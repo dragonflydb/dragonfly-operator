@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 
 	resourcesv1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
@@ -280,7 +281,11 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 		statefulset.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
 				Exec: &corev1.ExecAction{
-					Command: []string{"/bin/sh", "-c", defaultPreStopTakeoverScript},
+					Command: []string{
+						"/bin/sh", "-c", defaultPreStopTakeoverScript, "prestop",
+						strconv.Itoa(PreStopTakeoverTimeoutSeconds),
+						strconv.Itoa(PreStopCommandTimeoutSeconds),
+					},
 				},
 			},
 		}
