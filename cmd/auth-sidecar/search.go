@@ -35,6 +35,7 @@ var (
 type ldapDirectory interface {
 	Bind(username, password string) error
 	Search(request *ldap.SearchRequest) (*ldap.SearchResult, error)
+	SearchWithPaging(request *ldap.SearchRequest, pagingSize uint32) (*ldap.SearchResult, error)
 }
 
 func search(ctx context.Context, cfg config, username, password string) (string, error) {
@@ -115,9 +116,9 @@ func searchGroups(cfg config, directory ldapDirectory, userDN string) (string, e
 	if err != nil {
 		return "", err
 	}
-	searchResult, err := directory.Search(ldap.NewSearchRequest(cfg.GroupSearchBaseDN, scope,
+	searchResult, err := directory.SearchWithPaging(ldap.NewSearchRequest(cfg.GroupSearchBaseDN, scope,
 		ldap.NeverDerefAliases, 0, int(cfg.TimeoutLDAPOperation.Seconds()), false,
-		cfg.groupFilter(userDN), []string{cfg.GroupSearchDNAttribute}, nil))
+		cfg.groupFilter(userDN), []string{cfg.GroupSearchDNAttribute}, nil), 500)
 	if err != nil {
 		return "", fmt.Errorf("group search: %w", err)
 	}
