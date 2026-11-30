@@ -149,7 +149,7 @@ func (cfg config) validate() error {
 		return errors.New("ldap timeout connection must be greater than zero")
 	}
 	if cfg.TimeoutLDAPOperation < 1*time.Second {
-		return errors.New("ldap timeout ldap operation must be greater than one")
+		return errors.New("ldap timeout ldap operation must be at least one second")
 	}
 
 	// tls
