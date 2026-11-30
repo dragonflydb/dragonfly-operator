@@ -530,6 +530,9 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 		}
 
 		if df.Spec.Authentication.LDAP != nil {
+			if df.Spec.MemcachedPort == AuthSidecarPort {
+				return nil, fmt.Errorf("spec.memcachedPort cannot be %d when LDAP authentication is enabled", AuthSidecarPort)
+			}
 			statefulset.Spec.Template.Spec.Containers[0].Args = append(statefulset.Spec.Template.Spec.Containers[0].Args,
 				fmt.Sprintf("%s=true", AuthValidateArg),
 				fmt.Sprintf("%s=http://127.0.0.1:%d/validate", AuthValidateURLArg, AuthSidecarPort),
