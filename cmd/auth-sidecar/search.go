@@ -25,6 +25,8 @@ import (
 	"github.com/go-ldap/ldap/v3"
 )
 
+const groupSearchPageSize = 500
+
 var (
 	errEmptyCredentials   = errors.New("username and password must not be empty")
 	errUserNotFound       = errors.New("user not found")
@@ -35,6 +37,7 @@ var (
 type ldapDirectory interface {
 	Bind(username, password string) error
 	Search(request *ldap.SearchRequest) (*ldap.SearchResult, error)
+	SearchWithPaging(request *ldap.SearchRequest, pagingSize uint32) (*ldap.SearchResult, error)
 }
 
 func search(ctx context.Context, cfg config, username, password string) (string, error) {
@@ -115,9 +118,9 @@ func searchGroups(cfg config, directory ldapDirectory, userDN string) (string, e
 	if err != nil {
 		return "", err
 	}
-	searchResult, err := directory.Search(ldap.NewSearchRequest(cfg.GroupSearchBaseDN, scope,
+	searchResult, err := directory.SearchWithPaging(ldap.NewSearchRequest(cfg.GroupSearchBaseDN, scope,
 		ldap.NeverDerefAliases, 0, int(cfg.TimeoutLDAPOperation.Seconds()), false,
-		cfg.groupFilter(userDN), []string{cfg.GroupSearchDNAttribute}, nil))
+		cfg.groupFilter(userDN), []string{cfg.GroupSearchDNAttribute}, nil), groupSearchPageSize)
 	if err != nil {
 		return "", fmt.Errorf("group search: %w", err)
 	}
