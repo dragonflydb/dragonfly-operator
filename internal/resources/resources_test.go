@@ -2,13 +2,17 @@ package resources
 
 import (
 	"fmt"
+	"os"
+	"regexp"
 	"testing"
+	"time"
 
 	resourcesv1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -528,4 +532,201 @@ func TestGenerateDragonflyResources_ServiceLinksDisabled(t *testing.T) {
 		}
 	}
 	t.Fatal("StatefulSet not found in generated resources")
+}
+
+func findContainer(sts *appsv1.StatefulSet, name string) *corev1.Container {
+	for i := range sts.Spec.Template.Spec.Containers {
+		if sts.Spec.Template.Spec.Containers[i].Name == name {
+			return &sts.Spec.Template.Spec.Containers[i]
+		}
+	}
+	return nil
+}
+
+func TestGenerateDragonflyResources_NoAuthSidecarByDefault(t *testing.T) {
+	df := newTestDragonfly(1)
+	df.Spec.Authentication = &resourcesv1.Authentication{}
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sts := findStatefulSet(objs)
+	require.NotNil(t, sts)
+	assert.Len(t, sts.Spec.Template.Spec.Containers, 1)
+	for _, arg := range sts.Spec.Template.Spec.Containers[0].Args {
+		assert.NotContains(t, arg, AuthValidateArg)
+	}
+}
+
+func newLDAPTestDragonfly() *resourcesv1.Dragonfly {
+	df := newTestDragonfly(1)
+	df.Spec.Authentication = &resourcesv1.Authentication{
+		LDAP: &resourcesv1.LDAPAuthentication{
+			Image:        "auth-sidecar:test",
+			Servers:      []string{"ldaps://ldap.example.org:636"},
+			SearchBindDN: "cn=admin,dc=example,dc=org",
+			SearchBindPasswordFromSecret: corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "ldap-bind"},
+				Key:                  "password",
+			},
+			UserSearchBaseDN: "ou=people,dc=example,dc=org",
+		},
+	}
+	return df
+}
+
+func TestGenerateDragonflyResources_LDAPAddsAuthSidecar(t *testing.T) {
+	df := newLDAPTestDragonfly()
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sts := findStatefulSet(objs)
+	require.NotNil(t, sts)
+	require.Len(t, sts.Spec.Template.Spec.Containers, 2)
+
+	dragonfly := sts.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, DragonflyContainerName, dragonfly.Name)
+	assert.Contains(t, dragonfly.Args, "--auth_validate=true")
+	assert.Contains(t, dragonfly.Args, "--auth_validate_url=http://127.0.0.1:8080/validate")
+
+	sidecar := findContainer(sts, AuthSidecarContainerName)
+	require.NotNil(t, sidecar)
+	assert.Equal(t, "auth-sidecar:test", sidecar.Image)
+	assert.Equal(t, "/healthz", sidecar.ReadinessProbe.HTTPGet.Path)
+	assert.Equal(t, []corev1.EnvVar{
+		{Name: "HTTP_PORT", Value: "8080"},
+		{Name: "LDAP_SERVERS", Value: "ldaps://ldap.example.org:636"},
+		{Name: "LDAP_SEARCH_BIND_DN", Value: "cn=admin,dc=example,dc=org"},
+		{
+			Name: "LDAP_SEARCH_BIND_PASSWORD",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					Name: "ldap-bind",
+					Key:  "password",
+				},
+			},
+		},
+		{Name: "LDAP_USER_SEARCH_BASE_DN", Value: "ou=people,dc=example,dc=org"},
+	}, sidecar.Env)
+}
+
+func TestGenerateDragonflyResources_LDAPDefaultImage(t *testing.T) {
+	df := newLDAPTestDragonfly()
+	df.Spec.Authentication.LDAP.Image = ""
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sidecar := findContainer(findStatefulSet(objs), AuthSidecarContainerName)
+	require.NotNil(t, sidecar)
+	assert.Equal(t, "ghcr.io/dragonflydb/operator-auth-sidecar:"+AuthSidecarVersion, sidecar.Image)
+}
+
+// The sidecar image is published under the operator release tag, so the default
+// tag has to follow the operator version, which the chart's appVersion records.
+func TestAuthSidecarVersion_MatchesOperatorVersion(t *testing.T) {
+	raw, err := os.ReadFile("../../charts/dragonfly-operator/Chart.yaml")
+	require.NoError(t, err)
+
+	match := regexp.MustCompile(`(?m)^appVersion:\s*"?([^"\s]+)"?`).FindSubmatch(raw)
+	require.NotNil(t, match, "appVersion not found in Chart.yaml")
+	assert.Equal(t, string(match[1]), AuthSidecarVersion)
+}
+
+func TestGenerateDragonflyResources_LDAPOptionalSettings(t *testing.T) {
+	secret := func(name, key string) *corev1.SecretKeySelector {
+		return &corev1.SecretKeySelector{
+			Name: name,
+			Key:  key,
+		}
+	}
+	fromSecret := func(selector *corev1.SecretKeySelector) *corev1.EnvVarSource {
+		return &corev1.EnvVarSource{SecretKeyRef: selector}
+	}
+
+	df := newLDAPTestDragonfly()
+	ldap := df.Spec.Authentication.LDAP
+	ldap.HTTP = &resourcesv1.LDAPAuthenticationHTTP{
+		ReadHeaderTimeout: &metav1.Duration{Duration: 1 * time.Second},
+		ReadTimeout:       &metav1.Duration{Duration: 2 * time.Second},
+		WriteTimeout:      &metav1.Duration{Duration: 3 * time.Second},
+		IdleTimeout:       &metav1.Duration{Duration: 4 * time.Second},
+		ShutdownTimeout:   &metav1.Duration{Duration: 90 * time.Second},
+	}
+	ldap.TimeoutConnection = &metav1.Duration{Duration: 6 * time.Second}
+	ldap.TimeoutLDAPOperation = &metav1.Duration{Duration: 7 * time.Second}
+	ldap.UseStartTLS = true
+	ldap.TLSCACertSecret = secret("ldap-ca", "ca.crt")
+	ldap.TLSCertSecret = secret("ldap-client", "tls.crt")
+	ldap.TLSKeySecret = secret("ldap-client", "tls.key")
+	ldap.UserSearchFilter = "(objectClass=inetOrgPerson)"
+	ldap.UserSearchAttribute = "cn"
+	ldap.UserSearchDNAttribute = "distinguishedName"
+	ldap.UserSearchScope = "one"
+	ldap.GroupMappings = []resourcesv1.LDAPGroupMapping{
+		{GroupDN: "cn=admins,ou=groups,dc=example,dc=org", ACLUser: "admin"},
+		{GroupDN: "cn=readers,ou=groups,dc=example,dc=org", ACLUser: "reader"},
+	}
+	ldap.GroupSearchBaseDN = "ou=groups,dc=example,dc=org"
+	ldap.GroupSearchFilter = "(objectClass=groupOfNames)"
+	ldap.GroupSearchAttribute = "uniqueMember"
+	ldap.GroupSearchDNAttribute = "dn"
+	ldap.GroupSearchScope = "base"
+	ldap.Resources = &corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")},
+	}
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sidecar := findContainer(findStatefulSet(objs), AuthSidecarContainerName)
+	require.NotNil(t, sidecar)
+	assert.Equal(t, *ldap.Resources, sidecar.Resources)
+	assert.Equal(t, []corev1.EnvVar{
+		{Name: "HTTP_PORT", Value: "8080"},
+		{Name: "HTTP_READ_HEADER_TIMEOUT", Value: "1s"},
+		{Name: "HTTP_READ_TIMEOUT", Value: "2s"},
+		{Name: "HTTP_WRITE_TIMEOUT", Value: "3s"},
+		{Name: "HTTP_IDLE_TIMEOUT", Value: "4s"},
+		{Name: "HTTP_SHUTDOWN_TIMEOUT", Value: "1m30s"},
+		{Name: "LDAP_SERVERS", Value: "ldaps://ldap.example.org:636"},
+		{Name: "LDAP_TIMEOUT_CONNECTION", Value: "6s"},
+		{Name: "LDAP_TIMEOUT_LDAP_OPERATION", Value: "7s"},
+		{Name: "LDAP_USE_STARTTLS", Value: "true"},
+		{Name: "LDAP_TLS_CA_CERT", ValueFrom: fromSecret(secret("ldap-ca", "ca.crt"))},
+		{Name: "LDAP_TLS_CERT", ValueFrom: fromSecret(secret("ldap-client", "tls.crt"))},
+		{Name: "LDAP_TLS_KEY", ValueFrom: fromSecret(secret("ldap-client", "tls.key"))},
+		{Name: "LDAP_SEARCH_BIND_DN", Value: "cn=admin,dc=example,dc=org"},
+		{Name: "LDAP_SEARCH_BIND_PASSWORD", ValueFrom: fromSecret(secret("ldap-bind", "password"))},
+		{Name: "LDAP_USER_SEARCH_BASE_DN", Value: "ou=people,dc=example,dc=org"},
+		{Name: "LDAP_USER_SEARCH_FILTER", Value: "(objectClass=inetOrgPerson)"},
+		{Name: "LDAP_USER_SEARCH_ATTRIBUTE", Value: "cn"},
+		{Name: "LDAP_USER_SEARCH_DN_ATTRIBUTE", Value: "distinguishedName"},
+		{Name: "LDAP_USER_SEARCH_SCOPE", Value: "one"},
+		{
+			Name: "LDAP_GROUP_MAPPINGS",
+			Value: `[{"group_dn":"cn=admins,ou=groups,dc=example,dc=org","acl_user":"admin"},` +
+				`{"group_dn":"cn=readers,ou=groups,dc=example,dc=org","acl_user":"reader"}]`,
+		},
+		{Name: "LDAP_GROUP_SEARCH_BASE_DN", Value: "ou=groups,dc=example,dc=org"},
+		{Name: "LDAP_GROUP_SEARCH_FILTER", Value: "(objectClass=groupOfNames)"},
+		{Name: "LDAP_GROUP_SEARCH_ATTRIBUTE", Value: "uniqueMember"},
+		{Name: "LDAP_GROUP_SEARCH_DN_ATTRIBUTE", Value: "dn"},
+		{Name: "LDAP_GROUP_SEARCH_SCOPE", Value: "base"},
+	}, sidecar.Env)
+}
+
+func TestGenerateDragonflyResources_AdditionalContainerReplacesAuthSidecar(t *testing.T) {
+	df := newLDAPTestDragonfly()
+	df.Spec.AdditionalContainers = []corev1.Container{
+		{Name: AuthSidecarContainerName, Image: "custom-sidecar:1"},
+	}
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sts := findStatefulSet(objs)
+	require.Len(t, sts.Spec.Template.Spec.Containers, 2)
+	assert.Equal(t, "custom-sidecar:1", findContainer(sts, AuthSidecarContainerName).Image)
 }

@@ -17,8 +17,10 @@ limitations under the License.
 package resources
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
+	"strings"
 
 	resourcesv1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -528,6 +530,21 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 			// pass it as an arg
 			statefulset.Spec.Template.Spec.Containers[0].Args = append(statefulset.Spec.Template.Spec.Containers[0].Args, fmt.Sprintf("%s=%s/%s", TLSCACertPathArg, TLSCACertDir, TLSCACertFileName))
 		}
+
+		if df.Spec.Authentication.LDAP != nil {
+			if df.Spec.MemcachedPort == AuthSidecarPort {
+				return nil, fmt.Errorf("spec.memcachedPort cannot be %d when LDAP authentication is enabled", AuthSidecarPort)
+			}
+			statefulset.Spec.Template.Spec.Containers[0].Args = append(statefulset.Spec.Template.Spec.Containers[0].Args,
+				fmt.Sprintf("%s=true", AuthValidateArg),
+				fmt.Sprintf("%s=http://127.0.0.1:%d/validate", AuthValidateURLArg, AuthSidecarPort),
+			)
+			authSidecar, err := generateAuthSidecarContainer(df.Spec.Authentication.LDAP)
+			if err != nil {
+				return nil, err
+			}
+			statefulset.Spec.Template.Spec.Containers = append(statefulset.Spec.Template.Spec.Containers, authSidecar)
+		}
 	}
 
 	// When custom probe ConfigMaps are set, switch probes to use mounted scripts
@@ -686,6 +703,153 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 	}
 
 	return resources, nil
+}
+
+func generateAuthSidecarContainer(ldap *resourcesv1.LDAPAuthentication) (corev1.Container, error) {
+	// Unset optional settings are left out so the sidecar applies its defaults.
+	env := []corev1.EnvVar{
+		{Name: "HTTP_PORT", Value: fmt.Sprintf("%d", AuthSidecarPort)},
+	}
+	if ldap.HTTP != nil {
+		if ldap.HTTP.ReadHeaderTimeout != nil {
+			env = append(env, corev1.EnvVar{Name: "HTTP_READ_HEADER_TIMEOUT", Value: ldap.HTTP.ReadHeaderTimeout.Duration.String()})
+		}
+		if ldap.HTTP.ReadTimeout != nil {
+			env = append(env, corev1.EnvVar{Name: "HTTP_READ_TIMEOUT", Value: ldap.HTTP.ReadTimeout.Duration.String()})
+		}
+		if ldap.HTTP.WriteTimeout != nil {
+			env = append(env, corev1.EnvVar{Name: "HTTP_WRITE_TIMEOUT", Value: ldap.HTTP.WriteTimeout.Duration.String()})
+		}
+		if ldap.HTTP.IdleTimeout != nil {
+			env = append(env, corev1.EnvVar{Name: "HTTP_IDLE_TIMEOUT", Value: ldap.HTTP.IdleTimeout.Duration.String()})
+		}
+		if ldap.HTTP.ShutdownTimeout != nil {
+			env = append(env, corev1.EnvVar{Name: "HTTP_SHUTDOWN_TIMEOUT", Value: ldap.HTTP.ShutdownTimeout.Duration.String()})
+		}
+	}
+
+	env = append(env, corev1.EnvVar{Name: "LDAP_SERVERS", Value: strings.Join(ldap.Servers, ",")})
+	if ldap.TimeoutConnection != nil {
+		env = append(env, corev1.EnvVar{Name: "LDAP_TIMEOUT_CONNECTION", Value: ldap.TimeoutConnection.Duration.String()})
+	}
+	if ldap.TimeoutLDAPOperation != nil {
+		env = append(env, corev1.EnvVar{Name: "LDAP_TIMEOUT_LDAP_OPERATION", Value: ldap.TimeoutLDAPOperation.Duration.String()})
+	}
+
+	if ldap.UseStartTLS {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USE_STARTTLS", Value: "true"})
+	}
+	if ldap.TLSCACertSecret != nil {
+		env = append(env, corev1.EnvVar{
+			Name:      "LDAP_TLS_CA_CERT",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ldap.TLSCACertSecret},
+		})
+	}
+	if ldap.TLSCertSecret != nil {
+		env = append(env, corev1.EnvVar{
+			Name:      "LDAP_TLS_CERT",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ldap.TLSCertSecret},
+		})
+	}
+	if ldap.TLSKeySecret != nil {
+		env = append(env, corev1.EnvVar{
+			Name:      "LDAP_TLS_KEY",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ldap.TLSKeySecret},
+		})
+	}
+
+	env = append(env,
+		corev1.EnvVar{Name: "LDAP_SEARCH_BIND_DN", Value: ldap.SearchBindDN},
+		corev1.EnvVar{
+			Name: "LDAP_SEARCH_BIND_PASSWORD",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &ldap.SearchBindPasswordFromSecret,
+			},
+		},
+		corev1.EnvVar{Name: "LDAP_USER_SEARCH_BASE_DN", Value: ldap.UserSearchBaseDN},
+	)
+	if ldap.UserSearchFilter != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USER_SEARCH_FILTER", Value: ldap.UserSearchFilter})
+	}
+	if ldap.UserSearchAttribute != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USER_SEARCH_ATTRIBUTE", Value: ldap.UserSearchAttribute})
+	}
+	if ldap.UserSearchDNAttribute != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USER_SEARCH_DN_ATTRIBUTE", Value: ldap.UserSearchDNAttribute})
+	}
+	if ldap.UserSearchScope != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USER_SEARCH_SCOPE", Value: ldap.UserSearchScope})
+	}
+
+	if len(ldap.GroupMappings) > 0 {
+		// The sidecar reads the mappings as a JSON array.
+		type groupMapping struct {
+			GroupDN string `json:"group_dn"`
+			ACLUser string `json:"acl_user"`
+		}
+		mappings := make([]groupMapping, 0, len(ldap.GroupMappings))
+		for _, mapping := range ldap.GroupMappings {
+			mappings = append(mappings, groupMapping{GroupDN: mapping.GroupDN, ACLUser: mapping.ACLUser})
+		}
+		raw, err := json.Marshal(mappings)
+		if err != nil {
+			return corev1.Container{}, fmt.Errorf("failed to encode LDAP group mappings: %w", err)
+		}
+		env = append(env, corev1.EnvVar{Name: "LDAP_GROUP_MAPPINGS", Value: string(raw)})
+	}
+	if ldap.GroupSearchBaseDN != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_GROUP_SEARCH_BASE_DN", Value: ldap.GroupSearchBaseDN})
+	}
+	if ldap.GroupSearchFilter != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_GROUP_SEARCH_FILTER", Value: ldap.GroupSearchFilter})
+	}
+	if ldap.GroupSearchAttribute != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_GROUP_SEARCH_ATTRIBUTE", Value: ldap.GroupSearchAttribute})
+	}
+	if ldap.GroupSearchDNAttribute != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_GROUP_SEARCH_DN_ATTRIBUTE", Value: ldap.GroupSearchDNAttribute})
+	}
+	if ldap.GroupSearchScope != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_GROUP_SEARCH_SCOPE", Value: ldap.GroupSearchScope})
+	}
+
+	probe := func() *corev1.Probe {
+		return &corev1.Probe{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: "/healthz",
+				Port: intstr.FromInt32(AuthSidecarPort),
+			},
+			FailureThreshold: 3,
+			PeriodSeconds:    10,
+			SuccessThreshold: 1,
+			TimeoutSeconds:   5,
+		}
+	}
+
+	image := ldap.Image
+	if image == "" {
+		image = fmt.Sprintf("%s:%s", AuthSidecarImage, AuthSidecarVersion)
+	}
+
+	container := corev1.Container{
+		Name:           AuthSidecarContainerName,
+		Image:          image,
+		Env:            env,
+		ReadinessProbe: probe(),
+		LivenessProbe:  probe(),
+		SecurityContext: &corev1.SecurityContext{
+			AllowPrivilegeEscalation: new(false),
+			ReadOnlyRootFilesystem:   new(true),
+			RunAsNonRoot:             new(true),
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+			},
+		},
+	}
+	if ldap.Resources != nil {
+		container.Resources = *ldap.Resources
+	}
+	return container, nil
 }
 
 // mergeNamedSlices will merge base into override, override takes precendence
