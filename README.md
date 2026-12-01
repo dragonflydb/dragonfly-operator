@@ -123,19 +123,41 @@ spec:
     key: acl
   authentication:
     ldap:
-      server: ldaps://ldap.example.org:636
-      bindDN: cn=admin,dc=example,dc=org
-      bindPasswordFromSecret:
+      servers:
+        - ldaps://ldap.example.org:636
+      searchBindDN: cn=admin,dc=example,dc=org
+      searchBindPasswordFromSecret:
         name: dragonfly-ldap-bind
         key: password
-      searchBaseDN: ou=people,dc=example,dc=org
+      userSearchBaseDN: ou=people,dc=example,dc=org
 ```
 
 - `image` is optional. It defaults to `ghcr.io/dragonflydb/operator-auth-sidecar`, tagged with the operator version, which every operator release publishes. 
 - The Dragonfly image must support the `--auth_validate` and `--auth_validate_url` flags. 
 - The authenticated username must name an active Dragonfly ACL user, so define the users with `spec.aclFromSecret`. Passwords in the ACL file are not used while `AUTH` is delegated.
-- `searchFilter`, `searchAttribute`, `searchScope`, `startTLS` and `caCertSecret` are optional, and `resources` sets the sidecar's resource limits.
+- `servers` takes exactly one URL for now.
+- `userSearchFilter`, `userSearchAttribute`, `userSearchDNAttribute` and `userSearchScope` tune the user search.
+- `useStartTLS`, `tlsCACertSecret`, `tlsCertSecret` and `tlsKeySecret` configure TLS to the LDAP server. The client certificate and key must be set together.
+- `timeoutConnection` and `timeoutLDAPOperation` bound the LDAP calls, and `http` sets the timeouts of the sidecar's HTTP server (`readHeaderTimeout`, `readTimeout`, `writeTimeout`, `idleTimeout`, `shutdownTimeout`).
+- `resources` sets the sidecar's resource limits.
 - The sidecar listens on port 8080.
+
+To authenticate by LDAP group instead of by username, set `groupMappings`. The sidecar then looks up the groups of the user and authenticates it as the `aclUser` of the first mapping whose group the user is a member of, so `aclUser` is what must name an ACL user. Users without a mapped group are rejected.
+
+```yaml
+  authentication:
+    ldap:
+      # ...
+      groupSearchBaseDN: ou=groups,dc=example,dc=org
+      groupSearchFilter: (objectClass=groupOfNames)
+      groupMappings:
+        - groupDN: cn=admins,ou=groups,dc=example,dc=org
+          aclUser: admin
+        - groupDN: cn=readers,ou=groups,dc=example,dc=org
+          aclUser: reader
+```
+
+`groupSearchBaseDN` is required with `groupMappings`, while `groupSearchFilter`, `groupSearchAttribute`, `groupSearchDNAttribute` and `groupSearchScope` are optional.
 
 See [`config/samples/v1alpha1_dragonfly_ldap.yaml`](config/samples/v1alpha1_dragonfly_ldap.yaml) for a full example.
 

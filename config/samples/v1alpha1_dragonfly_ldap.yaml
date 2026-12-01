@@ -29,10 +29,11 @@ spec:
     key: acl
   authentication:
     ldap:
-      server: ldap://openldap.default.svc:389
-      bindDN: cn=admin,dc=example,dc=org
-      bindPasswordFromSecret:
+      servers:
+        - ldap://openldap.default.svc:389
+      searchBindDN: cn=admin,dc=example,dc=org
+      searchBindPasswordFromSecret:
         name: dragonfly-ldap-bind
         key: password
-      searchBaseDN: ou=people,dc=example,dc=org
-      searchFilter: (objectClass=inetOrgPerson)
+      userSearchBaseDN: ou=people,dc=example,dc=org
+      userSearchFilter: (objectClass=inetOrgPerson)
