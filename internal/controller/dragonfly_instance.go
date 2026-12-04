@@ -767,9 +767,7 @@ func (dfi *DragonflyInstance) reconcileResources(ctx context.Context) error {
 		}
 		dfi.log.Info("patched resource", "resource", desired.GetName())
 	}
-	// The generator decides whether a PDB is wanted (replicas and spec.pdb.enabled).
-	// When it produced none, remove any PDB left from an earlier spec.
-	if !containsPodDisruptionBudget(dfResources) {
+	if dfi.df.Spec.Replicas < 2 || !dfi.df.Spec.Pdb.PdbEnabled() {
 		if err = dfi.client.Delete(ctx, &policyv1.PodDisruptionBudget{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      dfi.df.Name,
@@ -1277,14 +1275,4 @@ func (dfi *DragonflyInstance) getMasterCandidate(ctx context.Context, pod *corev
 		}
 	}
 	return c
-}
-
-// containsPodDisruptionBudget reports whether the generated resources include a PodDisruptionBudget.
-func containsPodDisruptionBudget(objs []client.Object) bool {
-	for _, obj := range objs {
-		if _, ok := obj.(*policyv1.PodDisruptionBudget); ok {
-			return true
-		}
-	}
-	return false
 }
