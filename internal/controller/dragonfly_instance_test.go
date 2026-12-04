@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -260,6 +261,50 @@ func TestReconcileResources_PreservesPodManagementPolicy(t *testing.T) {
 			assert.NotContains(t, event, "PodManagementPolicy")
 		}
 	})
+}
+
+func TestReconcileResources_PdbFollowsSpec(t *testing.T) {
+	ctx := context.Background()
+	key := client.ObjectKey{Namespace: "default", Name: "df"}
+	pdbExists := func(c client.Client) bool {
+		err := c.Get(ctx, key, &policyv1.PodDisruptionBudget{})
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+
+	df := &dfv1alpha1.Dragonfly{
+		ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default", UID: "uid"},
+		Spec:       dfv1alpha1.DragonflySpec{Replicas: 3},
+	}
+	c, _, dfi := newReconcileFixture(t, df)
+
+	require.NoError(t, dfi.reconcileResources(ctx))
+	assert.True(t, pdbExists(c), "replicas > 1 with spec.pdb unset keeps the PDB")
+
+	// Reconciling again must not delete the PDB it manages.
+	require.NoError(t, dfi.reconcileResources(ctx))
+	assert.True(t, pdbExists(c), "a second reconcile keeps the PDB")
+
+	disabled := false
+	df.Spec.Pdb = &dfv1alpha1.PdbSpec{Enabled: &disabled}
+	require.NoError(t, dfi.reconcileResources(ctx))
+	assert.False(t, pdbExists(c), "turning spec.pdb.enabled off deletes the existing PDB")
+
+	// Deleting an already-absent PDB is not an error.
+	require.NoError(t, dfi.reconcileResources(ctx))
+	assert.False(t, pdbExists(c))
+
+	enabled := true
+	df.Spec.Pdb.Enabled = &enabled
+	require.NoError(t, dfi.reconcileResources(ctx))
+	assert.True(t, pdbExists(c), "turning it back on recreates the PDB")
+
+	df.Spec.Replicas = 1
+	require.NoError(t, dfi.reconcileResources(ctx))
+	assert.False(t, pdbExists(c), "scaling to one replica deletes the PDB, as before")
 }
 
 func newReconcileFixture(t *testing.T, df *dfv1alpha1.Dragonfly) (client.Client, *record.FakeRecorder, *DragonflyInstance) {
