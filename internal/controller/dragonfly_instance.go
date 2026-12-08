@@ -1338,6 +1338,30 @@ func (dfi *DragonflyInstance) preStopTakeoverTarget(ctx context.Context) (*corev
 	return target, nil
 }
 
+// resolvePreStopTakeover decides how the election proceeds after getMaster
+// failed with masterErr. It returns the replica the preStop hook handed the
+// master role to, if any, or hold=true while the hook may still be running.
+// Both ErrNoHealthyMaster (old master still present but terminating) and
+// ErrNoMaster (old master pod already gone) qualify: a completed handoff must
+// survive the removal of the old pod.
+func (dfi *DragonflyInstance) resolvePreStopTakeover(ctx context.Context, masterErr error) (target *corev1.Pod, hold bool, err error) {
+	if !errors.Is(masterErr, ErrNoHealthyMaster) && !errors.Is(masterErr, ErrNoMaster) {
+		return nil, false, nil
+	}
+
+	target, err = dfi.preStopTakeoverTarget(ctx)
+	if err != nil || target != nil {
+		return target, false, err
+	}
+
+	hold, err = dfi.preStopTakeoverInFlight(ctx)
+	if err != nil || hold {
+		return nil, hold, err
+	}
+
+	return nil, false, nil
+}
+
 // isConfiguredContainer reports whether the pod's current dragonfly container is
 // the one the operator configured as a replica. Pods configured before the
 // annotation existed do not qualify, so they fall back to the ordinary election.

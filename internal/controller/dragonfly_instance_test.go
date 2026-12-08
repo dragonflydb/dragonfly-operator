@@ -882,3 +882,75 @@ func TestReplicaOf_RecordsContainerID(t *testing.T) {
 	require.NoError(t, dfi.client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "df-1"}, &got))
 	assert.Equal(t, "containerd://df-1", got.Annotations[resources.ReplicaContainerIDAnnotationKey])
 }
+
+// Regression: if the old master pod is already gone, getMaster fails with
+// ErrNoMaster. The handoff must still be adopted, or the election prefers a
+// lagging replica over the promoted one.
+func TestResolvePreStopTakeover_OldMasterGone(t *testing.T) {
+	dfi := newPreStopInstance(t, true,
+		preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master"},
+		preStopPod{name: "df-2", ip: "10.0.0.3", role: resources.Replica, redisRole: "replica"},
+	)
+
+	target, hold, err := dfi.resolvePreStopTakeover(context.Background(), ErrNoMaster)
+	require.NoError(t, err)
+	assert.False(t, hold)
+	require.NotNil(t, target)
+	assert.Equal(t, "df-1", target.Name)
+}
+
+func TestResolvePreStopTakeover_NoTakeover(t *testing.T) {
+	tests := []struct {
+		name      string
+		enabled   bool
+		masterErr error
+		pods      []preStopPod
+	}{
+		{
+			name:      "old master gone and no replica promoted",
+			enabled:   true,
+			masterErr: ErrNoMaster,
+			pods: []preStopPod{
+				{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "replica"},
+			},
+		},
+		{
+			name:      "feature disabled",
+			enabled:   false,
+			masterErr: ErrNoMaster,
+			pods: []preStopPod{
+				{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master"},
+			},
+		},
+		{
+			name:      "multiple masters are not a takeover",
+			enabled:   true,
+			masterErr: ErrIncorrectMasters,
+			pods: []preStopPod{
+				{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dfi := newPreStopInstance(t, tt.enabled, tt.pods...)
+
+			target, hold, err := dfi.resolvePreStopTakeover(context.Background(), tt.masterErr)
+			require.NoError(t, err)
+			assert.False(t, hold)
+			assert.Nil(t, target)
+		})
+	}
+}
+
+func TestResolvePreStopTakeover_HoldsWhileHookRuns(t *testing.T) {
+	dfi := newPreStopInstance(t, true,
+		preStopPod{name: "df-0", ip: "10.0.0.1", role: resources.Master, redisRole: "master", terminating: true},
+		preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "replica"},
+	)
+
+	target, hold, err := dfi.resolvePreStopTakeover(context.Background(), ErrNoHealthyMaster)
+	require.NoError(t, err)
+	assert.True(t, hold)
+	assert.Nil(t, target)
+}

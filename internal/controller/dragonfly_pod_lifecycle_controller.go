@@ -81,28 +81,16 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if isMasterError(err) {
 			log.Info("failed to get master pod", "error", err)
 
-			var takeoverTarget *corev1.Pod
-			if errors.Is(err, ErrNoHealthyMaster) {
-				// A replica that already took over in the master's preStop hook is
-				// adopted as is: the election would otherwise prefer a lagging replica.
-				var hookErr error
-				takeoverTarget, hookErr = dfi.preStopTakeoverTarget(ctx)
-				if hookErr != nil {
-					return ctrl.Result{}, fmt.Errorf("failed to look up preStop takeover target: %w", hookErr)
-				}
-
-				if takeoverTarget == nil {
-					// The master may still be running its preStop REPLTAKEOVER hook.
-					// Promoting a replica now would detach it before the final writes are synced.
-					inFlight, hookErr := dfi.preStopTakeoverInFlight(ctx)
-					if hookErr != nil {
-						return ctrl.Result{}, fmt.Errorf("failed to check preStop takeover: %w", hookErr)
-					}
-					if inFlight {
-						log.Info("master is terminating, waiting for its preStop takeover before promoting")
-						return ctrl.Result{RequeueAfter: time.Second}, nil
-					}
-				}
+			// A replica that already took over in the master's preStop hook is adopted
+			// as is: the election would otherwise prefer a lagging replica. While the
+			// hook may still be running, promotion is held back.
+			takeoverTarget, hold, hookErr := dfi.resolvePreStopTakeover(ctx, err)
+			if hookErr != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to resolve preStop takeover: %w", hookErr)
+			}
+			if hold {
+				log.Info("master is terminating, waiting for its preStop takeover before promoting")
+				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
 
 			if errors.Is(err, ErrIncorrectMasters) || errors.Is(err, ErrNoHealthyMaster) {
