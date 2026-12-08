@@ -637,6 +637,7 @@ type preStopPod struct {
 	legacy           bool          // configured before the container ID annotation existed
 	infoError        bool          // INFO fails with a server error instead of answering
 	refused          bool          // connections are refused, like a master that stopped listening
+	offset           int64         // slave_repl_offset reported by INFO, when non-zero
 	roleSeq          []string      // roles reported by successive INFO calls, the last one repeats
 }
 
@@ -711,7 +712,11 @@ func newPreStopInstance(t *testing.T, enabled bool, pods ...preStopPod) *Dragonf
 		} else if len(p.roleSeq) > 0 {
 			addrs[p.ip] = fakeSequenceInfoServer(t, p.roleSeq)
 		} else {
-			addrs[p.ip] = fakeInfoServer(t, "# Replication\r\nrole:"+p.redisRole+"\r\n")
+			info := "# Replication\r\nrole:" + p.redisRole + "\r\n"
+			if p.offset != 0 {
+				info += "slave_repl_offset:" + strconv.FormatInt(p.offset, 10) + "\r\n"
+			}
+			addrs[p.ip] = fakeInfoServer(t, info)
 		}
 	}
 
@@ -1028,4 +1033,56 @@ func TestResolvePreStopTakeover_HandoffCompletesDuringHoldCheck(t *testing.T) {
 	assert.False(t, hold)
 	require.NotNil(t, target, "the promoted replica must be adopted")
 	assert.Equal(t, "df-1", target.Name)
+}
+
+// Regression: if the hold window expires before a delayed hook finishes, the
+// replica can still report replica in both takeover lookups and turn master
+// only when the election reads it. The election must recognize it from that
+// same read instead of ranking its missing offset below a lagging replica.
+func TestElection_KeepsReplicaPromotedAfterTakeoverLookups(t *testing.T) {
+	ctx := context.Background()
+	dfi := newPreStopInstance(t, true,
+		preStopPod{name: "df-0", ip: "10.0.0.1", role: resources.Master, refused: true, terminating: true},
+		preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, roleSeq: []string{"replica", "replica", "master"}},
+		preStopPod{name: "df-2", ip: "10.0.0.3", role: resources.Replica, redisRole: "replica", offset: 1000},
+	)
+
+	target, hold, err := dfi.resolvePreStopTakeover(ctx, ErrNoHealthyMaster)
+	require.NoError(t, err)
+	require.False(t, hold)
+	require.Nil(t, target, "both lookups still see a replica")
+
+	pods, err := dfi.getPods(ctx)
+	require.NoError(t, err)
+	elected := selectMasterCandidate(pods.Items, isHealthy, func(p *corev1.Pod) MasterCandidate {
+		return dfi.getMasterCandidate(ctx, p)
+	})
+	require.NotNil(t, elected)
+	assert.Equal(t, "df-1", elected.Name, "the replica that turned master must not be demoted for a lagging one")
+}
+
+func TestGetMasterCandidate_PromotedReplica(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled bool
+		pod     preStopPod
+		want    bool
+	}{
+		{"configured replica reporting master", true, preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master"}, true},
+		{"replica still replicating", true, preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "replica"}, false},
+		{"unlabeled pod reporting master", true, preStopPod{name: "df-1", ip: "10.0.0.2", role: "", redisRole: "master"}, false},
+		{"restarted replica reporting master", true, preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master", restarted: true}, false},
+		{"legacy replica without container ID", true, preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master", legacy: true}, false},
+		{"feature disabled", false, preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, redisRole: "master"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dfi := newPreStopInstance(t, tt.enabled, tt.pod)
+			pods, err := dfi.getPods(context.Background())
+			require.NoError(t, err)
+
+			c := dfi.getMasterCandidate(context.Background(), &pods.Items[0])
+			assert.Equal(t, tt.want, c.PromotedReplica)
+		})
+	}
 }

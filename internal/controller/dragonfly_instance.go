@@ -1407,6 +1407,10 @@ func (dfi *DragonflyInstance) getMasterCandidate(ctx context.Context, pod *corev
 		return c
 	}
 	data := parseInfoToMap(info)
+	// Judge the promotion from the same INFO response that ranks the candidate: a
+	// replica can turn master between a separate lookup and this read.
+	c.PromotedReplica = dfi.df.Spec.EnablePreStopTakeover && data["role"] == resources.Master &&
+		isReplica(pod) && isHealthy(pod) && isConfiguredContainer(pod)
 	if offsetStr, ok := data["slave_repl_offset"]; ok && offsetStr != "" {
 		if offset, err := strconv.ParseInt(offsetStr, 10, 64); err == nil {
 			c.Offset = offset

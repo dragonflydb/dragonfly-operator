@@ -160,6 +160,14 @@ func TestSelectMasterCandidate(t *testing.T) {
 	}
 }
 
+func TestIsBetterCandidate_PromotedReplica(t *testing.T) {
+	promoted := MasterCandidate{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "df-2"}}, IsReplica: true, PromotedReplica: true}
+	lagging := MasterCandidate{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "df-1"}}, IsReplica: true, Offset: 1000}
+
+	assert.True(t, isBetterCandidate(&promoted, &lagging), "the promoted replica beats a lagging replica with a higher offset and lower ordinal")
+	assert.False(t, isBetterCandidate(&lagging, &promoted))
+}
+
 func TestTerminatingSince(t *testing.T) {
 	now := time.Now()
 
