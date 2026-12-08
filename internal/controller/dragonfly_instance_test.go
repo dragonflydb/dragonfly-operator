@@ -23,6 +23,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -533,6 +534,57 @@ func fakeInfoServer(t *testing.T, info string) string {
 	return ln.Addr().String()
 }
 
+// fakeSequenceInfoServer answers successive INFO replication calls with the
+// given roles, repeating the last one, to model a role that changes mid-reconcile.
+func fakeSequenceInfoServer(t *testing.T, roles []string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	var mu sync.Mutex
+	calls := 0
+	nextRole := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		role := roles[min(calls, len(roles)-1)]
+		calls++
+		return role
+	}
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				for {
+					args, err := readRESPArray(r)
+					if err != nil {
+						return
+					}
+					switch strings.ToUpper(args[0]) {
+					case "INFO":
+						info := "# Replication\r\nrole:" + nextRole() + "\r\n"
+						_, err = conn.Write([]byte("$" + strconv.Itoa(len(info)) + "\r\n" + info + "\r\n"))
+					case "HELLO":
+						_, err = conn.Write([]byte("-ERR unknown command\r\n"))
+					default:
+						_, err = conn.Write([]byte("+OK\r\n"))
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
 // fakeErrorServer rejects every command, like a server that is busy mid-takeover.
 func fakeErrorServer(t *testing.T) string {
 	t.Helper()
@@ -584,6 +636,8 @@ type preStopPod struct {
 	restarted        bool          // container restarted since it was configured as a replica
 	legacy           bool          // configured before the container ID annotation existed
 	infoError        bool          // INFO fails with a server error instead of answering
+	refused          bool          // connections are refused, like a master that stopped listening
+	roleSeq          []string      // roles reported by successive INFO calls, the last one repeats
 }
 
 // newPreStopInstance builds an instance whose pods answer INFO replication
@@ -650,8 +704,12 @@ func newPreStopInstance(t *testing.T, enabled bool, pods ...preStopPod) *Dragonf
 			pod.Finalizers = []string{"test/hold"}
 		}
 		objs = append(objs, pod)
-		if p.infoError {
+		if p.refused {
+			addrs[p.ip] = closedAddr(t)
+		} else if p.infoError {
 			addrs[p.ip] = fakeErrorServer(t)
+		} else if len(p.roleSeq) > 0 {
+			addrs[p.ip] = fakeSequenceInfoServer(t, p.roleSeq)
 		} else {
 			addrs[p.ip] = fakeInfoServer(t, "# Replication\r\nrole:"+p.redisRole+"\r\n")
 		}
@@ -953,4 +1011,21 @@ func TestResolvePreStopTakeover_HoldsWhileHookRuns(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, hold)
 	assert.Nil(t, target)
+}
+
+// Regression: the replica can turn master after the first lookup but before the
+// hold check, while the old master has already stopped answering. The target
+// must be re-read once the hold is released, or the election runs against it.
+func TestResolvePreStopTakeover_HandoffCompletesDuringHoldCheck(t *testing.T) {
+	dfi := newPreStopInstance(t, true,
+		preStopPod{name: "df-0", ip: "10.0.0.1", role: resources.Master, refused: true, terminating: true},
+		preStopPod{name: "df-1", ip: "10.0.0.2", role: resources.Replica, roleSeq: []string{"replica", "master"}},
+		preStopPod{name: "df-2", ip: "10.0.0.3", role: resources.Replica, redisRole: "replica"},
+	)
+
+	target, hold, err := dfi.resolvePreStopTakeover(context.Background(), ErrNoHealthyMaster)
+	require.NoError(t, err)
+	assert.False(t, hold)
+	require.NotNil(t, target, "the promoted replica must be adopted")
+	assert.Equal(t, "df-1", target.Name)
 }

@@ -1359,7 +1359,12 @@ func (dfi *DragonflyInstance) resolvePreStopTakeover(ctx context.Context, master
 		return nil, hold, err
 	}
 
-	return nil, false, nil
+	// The hook can finish between the lookup above and the hold check: the
+	// replica turns master and the old master then stops answering, which
+	// releases the hold. Look again so the election does not run against a
+	// handoff that has just completed.
+	target, err = dfi.preStopTakeoverTarget(ctx)
+	return target, false, err
 }
 
 // isConfiguredContainer reports whether the pod's current dragonfly container is
