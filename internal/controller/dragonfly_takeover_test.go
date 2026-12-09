@@ -1,0 +1,537 @@
+/*
+Copyright 2023 DragonflyDB authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	dfv1alpha1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
+	"github.com/dragonflydb/dragonfly-operator/internal/resources"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+const (
+	testMasterIP   = "127.0.0.1"
+	testReplicaIP  = "127.0.0.2"
+	testReplica2IP = "127.0.0.3"
+	testGoneIP     = "127.0.0.9"
+
+	// testGracePeriodSeconds is the terminating master's grace period.
+	testGracePeriodSeconds = 40
+)
+
+// A drained master keeps serving until it gets SIGTERM. The operator must hand
+// over with REPLTAKEOVER, which waits for the replica to catch up, instead of
+// SLAVE OF NO ONE, which drops the writes the replica has not applied yet.
+func TestPodLifecycleTakesOverFromTerminatingMaster(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, true, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+
+	result, err := env.reconcile(t)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter)
+
+	assert.Contains(t, replica.list(), "repltakeover 5")
+	assert.NotContains(t, strings.Join(replica.list(), "\n"), "slaveof", "the replica must not be promoted without catching up")
+	assert.NotContains(t, strings.Join(master.list(), "\n"), "slaveof")
+	assert.NotContains(t, master.list(), "shutdown", "REPLTAKEOVER shuts the old master down itself")
+
+	newMaster := env.pod(t, env.replicas[0])
+	assert.Equal(t, resources.Master, newMaster.Labels[resources.RoleLabelKey])
+	assert.Equal(t, testReplicaIP, newMaster.Annotations[resources.MasterIpAnnotationKey])
+	require.NoError(t, env.c.Get(t.Context(), client.ObjectKeyFromObject(env.df), env.df))
+	assert.Equal(t, PhaseReady, env.df.Status.Phase)
+	assert.Contains(t, drainEvents(env.r.EventRecorder.(*record.FakeRecorder)), "Normal Replication Took over from the terminating master")
+}
+
+// Reconciles after a takeover keep the new master: no second REPLTAKEOVER and no
+// promotion of the other replica.
+func TestPodLifecycleRepeatedReconcilesAfterTakeover(t *testing.T) {
+	dfs := newFakeCluster(t)
+	dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, true, 42)
+	replica2 := dfs.replica(testReplica2IP, testMasterIP, true, 40)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP, testReplica2IP})
+
+	for range 3 {
+		_, err := env.reconcile(t)
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, 1, count(replica.list(), "repltakeover 5"))
+	assert.NotContains(t, replica2.list(), "slaveof no one")
+	assert.NotContains(t, replica2.list(), "repltakeover 5")
+	assert.Contains(t, replica2.list(), "slaveof "+testReplicaIP+" 9999")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+	assert.Equal(t, resources.Replica, env.pod(t, env.replicas[1]).Labels[resources.RoleLabelKey])
+}
+
+func count(list []string, item string) int {
+	n := 0
+	for _, s := range list {
+		if s == item {
+			n++
+		}
+	}
+	return n
+}
+
+// The chosen replica starts terminating while the operator still checks it, for
+// example because the rolling update or an eviction deleted it. The operator must
+// not hand the master role to it; the retry takes over to the other replica.
+func TestPodLifecycleSkipsCandidateThatStartsTerminating(t *testing.T) {
+	dfs := newFakeCluster(t)
+	dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, true, 42)
+	replica2 := dfs.replica(testReplica2IP, testMasterIP, true, 40)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP, testReplica2IP})
+	candidate := env.replicas[0]
+	candidate.Finalizers = []string{"test.dragonflydb.io/hold"}
+	require.NoError(t, env.c.Update(t.Context(), candidate))
+	var deleted atomic.Bool
+	replica.set(func(d *fakeDragonfly) {
+		d.onCommand = func(command string) {
+			if command == "ping" && deleted.CompareAndSwap(false, true) {
+				assert.NoError(t, env.c.Delete(t.Context(), candidate.DeepCopy()))
+			}
+		}
+	})
+
+	result, err := env.reconcile(t)
+	require.NoError(t, err)
+	require.True(t, deleted.Load())
+	assert.NotZero(t, result.RequeueAfter)
+	assert.NotContains(t, replica.list(), "repltakeover 5", "a terminating replica must not take over")
+
+	_, err = env.reconcile(t)
+	require.NoError(t, err)
+	assert.Contains(t, replica2.list(), "repltakeover 5")
+	assert.NotContains(t, replica2.list(), "slaveof no one")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[1]).Labels[resources.RoleLabelKey])
+}
+
+// After a node loss the terminating master no longer answers, so nothing can be
+// handed over and the operator promotes the replica as before.
+func TestPodLifecyclePromotesWhenTerminatingMasterIsGone(t *testing.T) {
+	dfs := newFakeCluster(t)
+	replica := dfs.replica(testReplicaIP, testGoneIP, false, 42)
+	env := newTakeoverEnv(t, testGoneIP, []string{testReplicaIP})
+
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+
+	commands := strings.Join(replica.list(), "\n")
+	assert.Contains(t, commands, "slaveof no one")
+	assert.NotContains(t, commands, "repltakeover")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+}
+
+// A master behind a blackhole accepts the connection but never replies. The role
+// probe must give up after terminatingMasterProbeTimeout, not after the client's
+// 10 s read timeout, so a lost master delays the promotion by at most the probe.
+func TestPodLifecycleProbeTimeoutHonouredForBlackholedMaster(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	master.set(func(d *fakeDragonfly) { d.blackhole = true })
+	replica := dfs.replica(testReplicaIP, testMasterIP, false, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+
+	start := time.Now()
+	_, err := env.reconcile(t)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+
+	assert.Less(t, elapsed, 2*terminatingMasterProbeTimeout+time.Second, "the probe must honour its context deadline")
+	assert.Contains(t, replica.list(), "slaveof no one")
+}
+
+// The replica's metadata still names the terminating master, but the replica itself
+// streams from another node. REPLTAKEOVER would hand over from the wrong master, so
+// the operator must check the live replication source and not take over.
+func TestPodLifecycleTakeoverRequiresLiveReplicationSource(t *testing.T) {
+	dfs := newFakeCluster(t)
+	dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testReplica2IP, true, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+	require.Equal(t, testMasterIP, env.replicas[0].Annotations[resources.MasterIpAnnotationKey])
+
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+
+	assert.NotContains(t, replica.list(), "repltakeover 5", "the replica does not follow the terminating master")
+}
+
+// takeoverEnv is a Dragonfly with a drained, terminating master pod and its
+// replica pods in a fake API server.
+type takeoverEnv struct {
+	c        client.Client
+	r        *DfPodLifeCycleReconciler
+	df       *dfv1alpha1.Dragonfly
+	master   *corev1.Pod
+	replicas []*corev1.Pod
+}
+
+type envConfig struct {
+	deletedAgo     time.Duration
+	notTerminating bool
+	funcs          []interceptor.Funcs
+}
+
+type envOption func(*envConfig)
+
+// deletedAgo sets when the old master's pod was deleted.
+func deletedAgo(d time.Duration) envOption { return func(c *envConfig) { c.deletedAgo = d } }
+
+// notTerminating leaves the master's pod running instead of terminating.
+func notTerminating() envOption { return func(c *envConfig) { c.notTerminating = true } }
+
+// intercept routes the fake API client's calls through funcs.
+func intercept(funcs interceptor.Funcs) envOption {
+	return func(c *envConfig) { c.funcs = append(c.funcs, funcs) }
+}
+
+func newTakeoverEnv(t *testing.T, masterIP string, replicaIPs []string, opts ...envOption) *takeoverEnv {
+	t.Helper()
+	var cfg envConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, dfv1alpha1.AddToScheme(scheme))
+	df := &dfv1alpha1.Dragonfly{
+		ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default"},
+		Spec:       dfv1alpha1.DragonflySpec{Replicas: int32(1 + len(replicaIPs))},
+		Status:     dfv1alpha1.DragonflyStatus{Phase: PhaseReady},
+	}
+	newPod := func(name, ip, role string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: df.Namespace,
+				Labels: map[string]string{
+					resources.DragonflyNameLabelKey:     df.Name,
+					resources.KubernetesPartOfLabelKey:  resources.KubernetesPartOf,
+					resources.KubernetesAppNameLabelKey: resources.KubernetesAppName,
+					resources.RoleLabelKey:              role,
+				},
+				Annotations: map[string]string{},
+			},
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				PodIP:             ip,
+				Conditions:        []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+				ContainerStatuses: []corev1.ContainerStatus{{Name: resources.DragonflyContainerName, Ready: true, ContainerID: "containerd://" + name}},
+			},
+		}
+	}
+	env := &takeoverEnv{df: df, master: newPod("df-0", masterIP, resources.Master)}
+	// An eviction sets the deletion timestamp, the end of the grace period, while the
+	// container still runs its preStop hook.
+	if !cfg.notTerminating {
+		env.master.DeletionGracePeriodSeconds = ptr.To(int64(testGracePeriodSeconds))
+		env.master.DeletionTimestamp = ptr.To(metav1.NewTime(time.Now().Add(testGracePeriodSeconds*time.Second - cfg.deletedAgo)))
+		env.master.Finalizers = []string{"test.dragonflydb.io/hold"}
+	}
+	objs := []client.Object{df, env.master}
+	for i, ip := range replicaIPs {
+		replica := newPod(fmt.Sprintf("df-%d", i+1), ip, resources.Replica)
+		replica.Annotations[resources.MasterIpAnnotationKey] = masterIP
+		env.replicas = append(env.replicas, replica)
+		objs = append(objs, replica)
+	}
+
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(df)
+	for _, f := range cfg.funcs {
+		builder = builder.WithInterceptorFuncs(f)
+	}
+	env.c = builder.Build()
+	env.r = &DfPodLifeCycleReconciler{Reconciler: Reconciler{Client: env.c, Scheme: scheme, EventRecorder: record.NewFakeRecorder(100)}}
+	return env
+}
+
+// reconcile runs the pod lifecycle reconciler for the old master's pod event.
+func (e *takeoverEnv) reconcile(t *testing.T) (ctrl.Result, error) {
+	t.Helper()
+	return e.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.master)})
+}
+
+// pod returns the current state of pod in the API server.
+func (e *takeoverEnv) pod(t *testing.T, pod *corev1.Pod) *corev1.Pod {
+	t.Helper()
+	var current corev1.Pod
+	require.NoError(t, e.c.Get(t.Context(), client.ObjectKeyFromObject(pod), &current))
+	return &current
+}
+
+// commandSeq orders commands across all fake servers of a test.
+var commandSeq atomic.Int64
+
+type commandLog struct {
+	mu       sync.Mutex
+	commands []string
+	seqs     []int64
+}
+
+func (l *commandLog) add(command string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.commands = append(l.commands, command)
+	l.seqs = append(l.seqs, commandSeq.Add(1))
+}
+
+// seq returns the global sequence number of the first matching command, or 0.
+func (l *commandLog) seq(command string) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, c := range l.commands {
+		if c == command {
+			return l.seqs[i]
+		}
+	}
+	return 0
+}
+
+func (l *commandLog) list() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.commands...)
+}
+
+// fakeCluster holds the fake Dragonfly servers of one test by IP, so REPLTAKEOVER on
+// a replica can shut its master down.
+type fakeCluster struct {
+	t     *testing.T
+	mu    sync.Mutex
+	nodes map[string]*fakeDragonfly
+}
+
+func newFakeCluster(t *testing.T) *fakeCluster {
+	return &fakeCluster{t: t, nodes: map[string]*fakeDragonfly{}}
+}
+
+func (fc *fakeCluster) node(ip string) *fakeDragonfly {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.nodes[ip]
+}
+
+func (fc *fakeCluster) master(ip string) *fakeDragonfly {
+	return fc.serve(ip, &fakeDragonfly{role: "master"})
+}
+
+func (fc *fakeCluster) replica(ip, masterIP string, linkUp bool, offset int) *fakeDragonfly {
+	return fc.serve(ip, &fakeDragonfly{role: "slave", masterHost: masterIP, linkUp: linkUp, offset: offset})
+}
+
+// fakeDragonfly answers the operator's commands on the admin port of one IP like a
+// Dragonfly node: SLAVE OF, REPLTAKEOVER and SHUTDOWN change its state, and it
+// records every command it receives.
+type fakeDragonfly struct {
+	commandLog
+
+	mu         sync.Mutex
+	role       string // "master" or "slave"
+	masterHost string
+	linkUp     bool
+	offset     int
+	// startedAt is when the node's Dragonfly process started (INFO server uptime).
+	startedAt time.Time
+	replies   map[string]string
+	// ignoreShutdown makes SHUTDOWN reply OK while the node keeps serving.
+	ignoreShutdown bool
+	// blackhole accepts connections but never replies, like a partitioned node.
+	blackhole bool
+	// onCommand runs before the node answers a command.
+	onCommand func(command string)
+	ln        net.Listener
+	conns     map[net.Conn]struct{}
+	down      bool
+}
+
+func (fc *fakeCluster) serve(ip string, d *fakeDragonfly) *fakeDragonfly {
+	t := fc.t
+	t.Helper()
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(resources.DragonflyAdminPort)))
+	require.NoError(t, err)
+	d.ln, d.conns, d.replies = ln, map[net.Conn]struct{}{}, map[string]string{}
+	if d.startedAt.IsZero() {
+		d.startedAt = time.Now().Add(-time.Hour)
+	}
+	fc.mu.Lock()
+	fc.nodes[ip] = d
+	fc.mu.Unlock()
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		d.stop()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			d.mu.Lock()
+			if d.down {
+				d.mu.Unlock()
+				conn.Close()
+				return
+			}
+			d.conns[conn] = struct{}{}
+			d.mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d.handle(t, fc, ip, conn)
+			}()
+		}
+	}()
+	return d
+}
+
+// reply overrides the reply to a command.
+func (d *fakeDragonfly) reply(command, response string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.replies[command] = response
+}
+
+func (d *fakeDragonfly) set(f func(d *fakeDragonfly)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	f(d)
+}
+
+// stop closes the listener and every connection, like a Dragonfly that exits.
+func (d *fakeDragonfly) stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.down = true
+	d.ln.Close()
+	for conn := range d.conns {
+		conn.Close()
+	}
+}
+
+func (d *fakeDragonfly) replicationInfo() string {
+	if d.role == "master" {
+		return "role:master\r\nconnected_slaves:0\r\n"
+	}
+	link := "down"
+	if d.linkUp {
+		link = "up"
+	}
+	return fmt.Sprintf("role:slave\r\nmaster_host:%s\r\nmaster_port:%d\r\nmaster_link_status:%s\r\nmaster_last_io_seconds_ago:0\r\nmaster_sync_in_progress:0\r\nslave_repl_offset:%d\r\n",
+		d.masterHost, resources.DragonflyAdminPort, link, d.offset)
+}
+
+func (d *fakeDragonfly) handle(t *testing.T, fc *fakeCluster, ip string, conn net.Conn) {
+	defer conn.Close()
+	bulk := func(s string) string { return fmt.Sprintf("$%d\r\n%s\r\n", len(s), s) }
+	reader := bufio.NewReader(conn)
+	for {
+		args, err := readRESPArray(reader)
+		if err != nil {
+			return
+		}
+		command := strings.ToLower(strings.Join(args, " "))
+		d.add(command)
+		d.mu.Lock()
+		hook, blackhole := d.onCommand, d.blackhole
+		d.mu.Unlock()
+		if blackhole {
+			continue
+		}
+		if hook != nil {
+			hook(command)
+		}
+
+		d.mu.Lock()
+		response, overridden := d.replies[command]
+		stopAfterReply := false
+		switch {
+		case overridden:
+		case strings.HasPrefix(command, "hello "):
+			response = "-ERR unknown command\r\n"
+		case strings.HasPrefix(command, "client "), strings.HasPrefix(command, "config set "):
+			response = "+OK\r\n"
+		case command == "ping":
+			response = "+PONG\r\n"
+		case command == "info persistence":
+			response = bulk("loading:0\r\n")
+		case command == "info server":
+			response = bulk(fmt.Sprintf("uptime_in_seconds:%d\r\n", int(time.Since(d.startedAt).Seconds())))
+		case command == "info replication":
+			response = bulk(d.replicationInfo())
+		case command == "slaveof no one":
+			d.role, d.masterHost = "master", ""
+			response = "+OK\r\n"
+		case strings.HasPrefix(command, "slaveof "):
+			d.role, d.masterHost = "slave", args[1]
+			d.linkUp = fc.node(args[1]) != nil
+			response = "+OK\r\n"
+		case strings.HasPrefix(command, "repltakeover "):
+			if d.role == "slave" && d.linkUp {
+				if old := fc.node(d.masterHost); old != nil {
+					old.stop()
+				}
+				d.role, d.masterHost = "master", ""
+				response = "+OK\r\n"
+			} else {
+				response = "-ERR Couldn't execute takeover\r\n"
+			}
+		case command == "shutdown":
+			response = "+OK\r\n"
+			stopAfterReply = !d.ignoreShutdown
+		default:
+			t.Errorf("unexpected command to %s: %v", ip, args)
+			response = "-ERR unexpected command\r\n"
+		}
+		d.mu.Unlock()
+		if _, err := io.WriteString(conn, response); err != nil {
+			return
+		}
+		if stopAfterReply {
+			d.stop()
+			return
+		}
+	}
+}
