@@ -63,6 +63,11 @@ const (
 	fenceRetryInterval = 500 * time.Millisecond
 	// candidateRetryInterval is how soon a failover that lost its candidate chooses again.
 	candidateRetryInterval = 200 * time.Millisecond
+	// promotionClockSlack absorbs clock skew between nodes and the whole seconds of
+	// uptime_in_seconds when a promotion mark is compared with a process start. A pod is
+	// adopted only if its process started at least this long before the mark, so a
+	// restart close to the mark is never adopted; such a pod is elected over instead.
+	promotionClockSlack = 2 * time.Second
 )
 
 // DragonflyInstance is an abstraction over the `Dragonfly` CRD and provides methods to handle replication.
@@ -545,6 +550,7 @@ func (dfi *DragonflyInstance) replicaOf(ctx context.Context, pod *corev1.Pod, ma
 		pod.Annotations = make(map[string]string)
 	}
 	pod.Annotations[resources.MasterIpAnnotationKey] = masterIp
+	clearPromotionMark(pod)
 
 	// for compatibility, to be removed in future version
 	ip := net.ParseIP(masterIp)
@@ -582,7 +588,7 @@ func (dfi *DragonflyInstance) replicaOfNoOne(ctx context.Context, pod *corev1.Po
 }
 
 // labelAsMaster records that pod serves as master: it sets the snapshot schedule if
-// only the master snapshots and labels the pod master.
+// only the master snapshots, labels the pod master and clears the promotion mark.
 func (dfi *DragonflyInstance) labelAsMaster(ctx context.Context, pod *corev1.Pod) error {
 	if dfi.df.Spec.Snapshot != nil && dfi.df.Spec.Snapshot.EnableOnMasterOnly {
 		dfi.log.Info("setting snapshot cron schedule on master", "pod", pod.Name)
@@ -603,12 +609,121 @@ func (dfi *DragonflyInstance) labelAsMaster(ctx context.Context, pod *corev1.Pod
 		pod.Annotations = make(map[string]string)
 	}
 	pod.Annotations[resources.MasterIpAnnotationKey] = masterIp
+	clearPromotionMark(pod)
 
 	if err := dfi.client.Patch(ctx, pod, patch); err != nil {
 		return fmt.Errorf("failed to update the role label on the pod: %w", err)
 	}
 
 	return nil
+}
+
+// markPromoting records on pod that the operator is about to promote it, before it
+// runs REPLTAKEOVER or SLAVE OF NO ONE (see resources.PromotingFromAnnotationKey). The
+// mark names the pod's current container and the time it was written, so a restart of
+// the pod after this point voids it (see findPromotedReplica).
+func (dfi *DragonflyInstance) markPromoting(ctx context.Context, pod *corev1.Pod, from string) error {
+	patch := client.MergeFrom(pod.DeepCopy())
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[resources.PromotingFromAnnotationKey] = from
+	pod.Annotations[resources.PromotingContainerAnnotationKey] = dragonflyContainerID(pod)
+	pod.Annotations[resources.PromotingSinceAnnotationKey] = time.Now().UTC().Format(time.RFC3339Nano)
+	if err := dfi.client.Patch(ctx, pod, patch); err != nil {
+		return fmt.Errorf("failed to mark pod %s for promotion: %w", pod.Name, err)
+	}
+	return nil
+}
+
+// clearPromotionMark removes the promotion mark from pod's annotations.
+func clearPromotionMark(pod *corev1.Pod) {
+	delete(pod.Annotations, resources.PromotingFromAnnotationKey)
+	delete(pod.Annotations, resources.PromotingContainerAnnotationKey)
+	delete(pod.Annotations, resources.PromotingSinceAnnotationKey)
+}
+
+// findPromotedReplica returns the pod that the operator marked for promotion and
+// that already serves as master, as after a REPLTAKEOVER or SLAVE OF NO ONE whose
+// metadata update failed or was cut short by an operator restart. It returns nil
+// unless exactly one such pod exists.
+//
+// A pod that restarted empty also answers as master, which is why only a marked pod
+// still running the marked incarnation is adopted: the same dragonfly container, and
+// a Dragonfly process that started before the mark (by its live uptime, which also
+// catches a restart the cached pod status does not show yet).
+//
+// A marked pod of that incarnation that is ready but cannot be probed may already be
+// master, and an election in its place could promote a stale replica, so the probe
+// error is returned and the caller retries instead of electing. This blocks failover
+// while such a pod is unreachable but still reported ready; once Kubernetes reports it
+// not ready (a lost node: about 40 s), it is skipped and the election goes ahead.
+func (dfi *DragonflyInstance) findPromotedReplica(ctx context.Context) (*corev1.Pod, error) {
+	pods, err := dfi.getPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list dragonfly pods: %w", err)
+	}
+
+	var promoted []*corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if _, marked := pod.Annotations[resources.PromotingFromAnnotationKey]; !marked || isMaster(pod) {
+			continue
+		}
+		since, err := time.Parse(time.RFC3339Nano, pod.Annotations[resources.PromotingSinceAnnotationKey])
+		container := pod.Annotations[resources.PromotingContainerAnnotationKey]
+		if err != nil || container == "" || container != dragonflyContainerID(pod) {
+			dfi.log.Info("pod marked for promotion runs another container than the marked one, not adopting it", "pod", pod.Name)
+			continue
+		}
+		ready, err := dfi.isPodReady(ctx, pod)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check pod %s marked for promotion: %w", pod.Name, err)
+		}
+		if !ready {
+			continue
+		}
+		role, started, err := dfi.roleAndStart(ctx, pod)
+		if err != nil {
+			return nil, fmt.Errorf("failed to probe pod %s marked for promotion: %w", pod.Name, err)
+		}
+		if role != resources.Master {
+			continue
+		}
+		if !started.Before(since.Add(-promotionClockSlack)) {
+			dfi.log.Info("pod marked for promotion restarted after the mark, not adopting it", "pod", pod.Name, "started", started, "marked", since)
+			continue
+		}
+		promoted = append(promoted, pod)
+	}
+	if len(promoted) > 1 {
+		dfi.log.Info("more than one pod marked for promotion serves as master, electing instead", "count", len(promoted))
+		return nil, nil
+	}
+	if len(promoted) == 0 {
+		return nil, nil
+	}
+	return promoted[0], nil
+}
+
+// roleAndStart probes pod's replication role and estimates when its Dragonfly process
+// started, from INFO server's uptime_in_seconds, within terminatingMasterProbeTimeout.
+func (dfi *DragonflyInstance) roleAndStart(ctx context.Context, pod *corev1.Pod) (string, time.Time, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, terminatingMasterProbeTimeout)
+	defer cancel()
+	role, err := dfi.getRedisRole(probeCtx, pod)
+	if err != nil || role != resources.Master {
+		return role, time.Time{}, err
+	}
+	info, err := dfi.getRedisClient(pod.Status.PodIP).Info(probeCtx, "server").Result()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	uptime, err := strconv.ParseInt(parseInfoToMap(info)["uptime_in_seconds"], 10, 64)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("no uptime in INFO server of pod %s: %w", pod.Name, err)
+	}
+	return role, time.Now().Add(-time.Duration(uptime) * time.Second), nil
 }
 
 // completeHandover finishes a handover to newMaster, which already serves as master:
@@ -1270,7 +1385,7 @@ func (dfi *DragonflyInstance) updatedMaster(ctx context.Context, oldMaster *core
 // When it does not take over although the terminating master answered as master, it
 // returns that master, so the caller can fence it before promoting a replica. Once
 // REPLTAKEOVER succeeded it returns true, with an error if the metadata update after
-// it failed.
+// it failed; the caller must then retry rather than elect another master.
 func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context) (bool, *corev1.Pod, error) {
 	pods, err := dfi.getPods(ctx)
 	if err != nil {
@@ -1317,12 +1432,16 @@ func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context)
 	if !dfi.stillEligible(ctx, newMaster) {
 		return false, nil, errCandidateGone
 	}
+	if err = dfi.markPromoting(ctx, newMaster, oldMaster.Name); err != nil {
+		return false, oldMaster, err
+	}
 	dfi.log.Info("master is terminating, handing over with REPLTAKEOVER", "master", oldMaster.Name, "replica", newMaster.Name)
 	if err = dfi.runReplTakeover(ctx, newMaster); err != nil {
 		return false, oldMaster, err
 	}
 
-	// newMaster holds the role from here on; a failure below only leaves metadata behind.
+	// newMaster holds the role from here on. A failure below only leaves metadata behind,
+	// which the next reconcile repairs by adopting newMaster (findPromotedReplica).
 	return true, nil, dfi.completeHandover(ctx, newMaster, oldMaster)
 }
 

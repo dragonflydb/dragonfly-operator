@@ -109,6 +109,20 @@ const (
 
 	MasterIpAnnotationKey = "operator.dragonflydb.io/masterIP"
 
+	// PromotingFromAnnotationKey marks a pod the operator is about to promote to master,
+	// with the old master's pod name as value (empty without one). It is written before
+	// REPLTAKEOVER or SLAVE OF NO ONE and removed once the pod is labeled master, so an
+	// operator that restarts in between adopts that pod instead of electing again.
+	PromotingFromAnnotationKey = "operator.dragonflydb.io/promoting-from"
+
+	// PromotingContainerAnnotationKey and PromotingSinceAnnotationKey bind the promotion
+	// mark to one run of the pod's Dragonfly process: the dragonfly container's ID and
+	// the time the mark was written (RFC 3339). A marked pod whose container was replaced,
+	// or whose process started after the mark, restarted, possibly empty, and is never
+	// adopted as master.
+	PromotingContainerAnnotationKey = "operator.dragonflydb.io/promoting-container"
+	PromotingSinceAnnotationKey     = "operator.dragonflydb.io/promoting-since"
+
 	RoleLabelKey = "role"
 
 	Master = "master"

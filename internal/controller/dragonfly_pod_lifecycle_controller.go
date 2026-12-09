@@ -186,7 +186,8 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 		switch {
 		case tookOver && takeoverErr != nil:
 			// The replica is master now and the old master is shut down; only metadata is
-			// missing.
+			// missing. An election could promote a stale replica, so retry instead: the next
+			// reconcile adopts the new master.
 			return ctrl.Result{}, fmt.Errorf("took over from the terminating master, but failed to finish the handover: %w", takeoverErr)
 		case tookOver:
 			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Took over from the terminating master")
@@ -196,6 +197,26 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 			return ctrl.Result{RequeueAfter: candidateRetryInterval}, nil
 		case takeoverErr != nil:
 			log.Info("takeover from the terminating master failed, promoting a replica instead", "error", takeoverErr)
+		}
+	}
+
+	// A pod promoted by an earlier reconcile, whose metadata update failed or was cut
+	// short by an operator restart, already serves as master and is adopted, not replaced.
+	if errors.Is(masterErr, ErrNoHealthyMaster) || errors.Is(masterErr, ErrNoMaster) {
+		promoted, err := dfi.findPromotedReplica(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if promoted != nil {
+			if liveMaster != nil && !r.fenced(ctx, dfi, liveMaster) {
+				return ctrl.Result{RequeueAfter: fenceRetryInterval}, nil
+			}
+			log.Info("adopting the pod that was already promoted to master", "pod", promoted.Name)
+			if err = dfi.completeHandover(ctx, promoted, nil); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to adopt the promoted master: %w", err)
+			}
+			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Adopted the promoted master")
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 	}
 
@@ -247,6 +268,13 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 
 	if !dfi.stillEligible(ctx, master) {
 		return ctrl.Result{RequeueAfter: candidateRetryInterval}, nil
+	}
+	from := ""
+	if liveMaster != nil {
+		from = liveMaster.Name
+	}
+	if err = dfi.markPromoting(ctx, master, from); err != nil {
+		return ctrl.Result{}, err
 	}
 	if err = dfi.configureReplication(ctx, master); err != nil {
 		// Check for transient replication errors.

@@ -18,6 +18,8 @@ package controller
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -99,6 +101,160 @@ func TestPodLifecycleRepeatedReconcilesAfterTakeover(t *testing.T) {
 	assert.Contains(t, replica2.list(), "slaveof "+testReplicaIP+" 9999")
 	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
 	assert.Equal(t, resources.Replica, env.pod(t, env.replicas[1]).Labels[resources.RoleLabelKey])
+}
+
+// REPLTAKEOVER succeeded, but labelling the new master failed. The new master holds
+// the role and the old one is gone, so another election would promote the other,
+// stale replica. The operator retries and adopts the replica that took over.
+func TestPodLifecycleTakeoverMetadataFailureDoesNotReelect(t *testing.T) {
+	dfs := newFakeCluster(t)
+	dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, true, 42)
+	replica2 := dfs.replica(testReplica2IP, testMasterIP, true, 40)
+	var failed atomic.Bool
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP, testReplica2IP}, intercept(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetName() == "df-1" && obj.GetLabels()[resources.RoleLabelKey] == resources.Master && failed.CompareAndSwap(false, true) {
+				return errors.New("injected API error")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}))
+
+	result, err := env.reconcile(t)
+	require.True(t, failed.Load())
+	assert.True(t, err != nil || result.RequeueAfter > 0, "the failed handover must be retried")
+	_, err = env.reconcile(t)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, count(replica.list(), "repltakeover 5"))
+	assert.NotContains(t, replica.list(), "slaveof no one")
+	assert.NotContains(t, replica2.list(), "slaveof no one", "a stale replica must not be promoted")
+	assert.Contains(t, replica2.list(), "slaveof "+testReplicaIP+" 9999")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+}
+
+// The operator restarted right after REPLTAKEOVER, before it labelled the new master.
+// The old master is gone, and the other replica has the higher offset it last saw
+// from the old master. The new operator must ask the pods for their role and adopt
+// the replica that took over instead of electing the stale one.
+func TestPodLifecycleAdoptsPromotedReplicaAfterRestart(t *testing.T) {
+	for _, oldMasterPodGone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("old master pod gone=%v", oldMasterPodGone), func(t *testing.T) {
+			dfs := newFakeCluster(t)
+			newMaster := dfs.master(testReplicaIP)
+			stale := dfs.replica(testReplica2IP, testGoneIP, false, 40)
+			env := newTakeoverEnv(t, testGoneIP, []string{testReplicaIP, testReplica2IP})
+			promoted := env.replicas[0]
+			markPromoted(promoted, env.master.Name, 5*time.Second)
+			require.NoError(t, env.c.Update(t.Context(), promoted))
+			request := env.master
+			if oldMasterPodGone {
+				env.master.Finalizers = nil
+				require.NoError(t, env.c.Update(t.Context(), env.master))
+				request = env.replicas[1]
+			}
+
+			_, err := env.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(request)})
+			require.NoError(t, err)
+
+			assert.NotContains(t, stale.list(), "slaveof no one", "a stale replica must not be promoted")
+			assert.NotContains(t, newMaster.list(), "slaveof no one")
+			assert.Contains(t, stale.list(), "slaveof "+testReplicaIP+" 9999")
+			adopted := env.pod(t, promoted)
+			assert.Equal(t, resources.Master, adopted.Labels[resources.RoleLabelKey])
+			assert.NotContains(t, adopted.Annotations, resources.PromotingFromAnnotationKey)
+			assert.NotContains(t, adopted.Annotations, resources.PromotingContainerAnnotationKey)
+			assert.NotContains(t, adopted.Annotations, resources.PromotingSinceAnnotationKey)
+		})
+	}
+}
+
+// A replica that restarted empty answers as master too, but it was never promoted.
+// Without the promotion annotation it is not adopted, and the replica with data wins.
+func TestPodLifecycleDoesNotAdoptUnpromotedMaster(t *testing.T) {
+	dfs := newFakeCluster(t)
+	restarted := dfs.master(testReplicaIP)
+	withData := dfs.replica(testReplica2IP, testGoneIP, false, 40)
+	env := newTakeoverEnv(t, testGoneIP, []string{testReplicaIP, testReplica2IP})
+
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+
+	assert.Contains(t, withData.list(), "slaveof no one")
+	assert.Contains(t, restarted.list(), "slaveof "+testReplica2IP+" 9999")
+}
+
+// A marked replica that restarted, possibly empty, answers as master too, but it is not
+// the incarnation the operator promoted: its container was replaced, or its process
+// started after the mark although the cached pod status still shows the old container.
+// It is not adopted, and the replica with data wins the election.
+func TestPodLifecycleDoesNotAdoptRestartedMarkedReplica(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		restart func(env *takeoverEnv, node *fakeDragonfly)
+	}{
+		{"container replaced", func(env *takeoverEnv, node *fakeDragonfly) {
+			env.replicas[0].Status.ContainerStatuses[0].ContainerID = "containerd://df-1-restarted"
+			require.NoError(t, env.c.Status().Update(t.Context(), env.replicas[0]))
+		}},
+		{"process restarted", func(env *takeoverEnv, node *fakeDragonfly) {
+			node.set(func(d *fakeDragonfly) { d.startedAt = time.Now() })
+		}},
+		{"process restarted right after the mark", func(env *takeoverEnv, node *fakeDragonfly) {
+			node.set(func(d *fakeDragonfly) { d.startedAt = time.Now().Add(-9 * time.Second) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dfs := newFakeCluster(t)
+			restarted := dfs.master(testReplicaIP)
+			withData := dfs.replica(testReplica2IP, testGoneIP, false, 40)
+			env := newTakeoverEnv(t, testGoneIP, []string{testReplicaIP, testReplica2IP})
+			markPromoted(env.replicas[0], env.master.Name, 10*time.Second)
+			require.NoError(t, env.c.Update(t.Context(), env.replicas[0]))
+			tc.restart(env, restarted)
+
+			_, err := env.reconcile(t)
+			require.NoError(t, err)
+
+			assert.Contains(t, withData.list(), "slaveof no one")
+			assert.Contains(t, restarted.list(), "slaveof "+testReplica2IP+" 9999")
+			assert.Equal(t, resources.Master, env.pod(t, env.replicas[1]).Labels[resources.RoleLabelKey])
+		})
+	}
+}
+
+// The replica that took over cannot be probed for a moment. It may already be master,
+// so the operator must retry instead of reading the error as "not promoted" and
+// electing the stale replica.
+func TestPodLifecyclePromotedReplicaProbeErrorBlocksElection(t *testing.T) {
+	dfs := newFakeCluster(t)
+	newMaster := dfs.master(testReplicaIP)
+	stale := dfs.replica(testReplica2IP, testGoneIP, false, 40)
+	env := newTakeoverEnv(t, testGoneIP, []string{testReplicaIP, testReplica2IP})
+	markPromoted(env.replicas[0], env.master.Name, 5*time.Second)
+	require.NoError(t, env.c.Update(t.Context(), env.replicas[0]))
+	newMaster.reply("info replication", "-ERR injected probe failure\r\n")
+
+	result, err := env.reconcile(t)
+	assert.True(t, err != nil || result.RequeueAfter > 0, "the election must be retried")
+	assert.NotContains(t, stale.list(), "slaveof no one", "a probe error must not elect the stale replica")
+	assert.NotContains(t, strings.Join(stale.list(), "\n"), "slaveof", "nothing is reconfigured while the probe fails")
+
+	newMaster.set(func(d *fakeDragonfly) { delete(d.replies, "info replication") })
+	_, err = env.reconcile(t)
+	require.NoError(t, err)
+	assert.NotContains(t, stale.list(), "slaveof no one")
+	assert.Contains(t, stale.list(), "slaveof "+testReplicaIP+" 9999")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+}
+
+// markPromoted gives pod the promotion mark the operator writes before a promotion,
+// marked ago before now, for its current container.
+func markPromoted(pod *corev1.Pod, from string, ago time.Duration) {
+	pod.Annotations[resources.PromotingFromAnnotationKey] = from
+	pod.Annotations[resources.PromotingContainerAnnotationKey] = pod.Status.ContainerStatuses[0].ContainerID
+	pod.Annotations[resources.PromotingSinceAnnotationKey] = time.Now().Add(-ago).UTC().Format(time.RFC3339Nano)
 }
 
 func count(list []string, item string) int {
