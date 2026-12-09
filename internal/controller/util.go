@@ -22,6 +22,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dragonflydb/dragonfly-operator/internal/resources"
 	appsv1 "k8s.io/api/apps/v1"
@@ -111,6 +112,18 @@ func isDragonflyContainerReady(containerStatuses []corev1.ContainerStatus) bool 
 	return false
 }
 
+// dragonflyContainerID returns the ID of the pod's current dragonfly container,
+// or an empty string when it is not known yet.
+func dragonflyContainerID(pod *corev1.Pod) string {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == resources.DragonflyContainerName {
+			return cs.ContainerID
+		}
+	}
+
+	return ""
+}
+
 // isTerminating returns true if the pod is terminating.
 func isTerminating(pod *corev1.Pod) bool {
 	if !pod.DeletionTimestamp.IsZero() {
@@ -124,6 +137,26 @@ func isTerminating(pod *corev1.Pod) bool {
 	}
 
 	return false
+}
+
+// terminatingSince returns when the pod started terminating: the start of its
+// deletion grace period, or the time it became a disruption target.
+func terminatingSince(pod *corev1.Pod) (time.Time, bool) {
+	if !pod.DeletionTimestamp.IsZero() {
+		start := pod.DeletionTimestamp.Time
+		if pod.DeletionGracePeriodSeconds != nil {
+			start = start.Add(-time.Duration(*pod.DeletionGracePeriodSeconds) * time.Second)
+		}
+		return start, true
+	}
+
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
+			return c.LastTransitionTime.Time, true
+		}
+	}
+
+	return time.Time{}, false
 }
 
 // getGVK returns the GroupVersionKind of the given object.
@@ -214,14 +247,20 @@ type MasterCandidate struct {
 	Pod       *corev1.Pod
 	IsReplica bool  // true if pod has role=replica label (was actively replicating, has data)
 	Offset    int64 // slave_repl_offset from INFO replication (0 if unavailable)
+	// PromotedReplica is true for a configured replica that already reports
+	// role:master in the INFO response used for ranking, i.e. the one the
+	// preStop hook handed the master role to. It has no slave_repl_offset, so it
+	// would otherwise lose to a lagging replica.
+	PromotedReplica bool
 }
 
 // selectMasterCandidate deterministically selects the best master candidate.
 //
 // Selection priority (highest to lowest):
-//  1. Pods with role=replica label (they were actively replicating and have data)
-//  2. Among replicas, highest slave_repl_offset (most up-to-date data)
-//  3. Tie-break by lowest pod ordinal
+//  1. A replica that the preStop hook already promoted (see PromotedReplica)
+//  2. Pods with role=replica label (they were actively replicating and have data)
+//  3. Among replicas, highest slave_repl_offset (most up-to-date data)
+//  4. Tie-break by lowest pod ordinal
 //
 // Pods without a replica role (e.g. a restarted master with no data) are only
 // chosen when no ready replica exists.
@@ -247,6 +286,10 @@ func selectMasterCandidate(pods []corev1.Pod, isReady func(*corev1.Pod) bool, ge
 
 // isBetterCandidate returns true if candidate a is a better master choice than b.
 func isBetterCandidate(a, b *MasterCandidate) bool {
+	// Keep the replica the preStop hook promoted: demoting it loses the writes it synced.
+	if a.PromotedReplica != b.PromotedReplica {
+		return a.PromotedReplica
+	}
 	// Prefer replicas over non-replicas (replicas have data).
 	if a.IsReplica != b.IsReplica {
 		return a.IsReplica

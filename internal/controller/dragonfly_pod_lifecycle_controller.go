@@ -81,6 +81,18 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if isMasterError(err) {
 			log.Info("failed to get master pod", "error", err)
 
+			// A replica that already took over in the master's preStop hook is adopted
+			// as is: the election would otherwise prefer a lagging replica. While the
+			// hook may still be running, promotion is held back.
+			takeoverTarget, hold, hookErr := dfi.resolvePreStopTakeover(ctx, err)
+			if hookErr != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to resolve preStop takeover: %w", hookErr)
+			}
+			if hold {
+				log.Info("master is terminating, waiting for its preStop takeover before promoting")
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+
 			if errors.Is(err, ErrIncorrectMasters) || errors.Is(err, ErrNoHealthyMaster) {
 				if err = dfi.deleteMasterRoleLabel(ctx); err != nil {
 					return ctrl.Result{}, fmt.Errorf("failed to delete master role label: %w", err)
@@ -92,16 +104,19 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{}, fmt.Errorf("failed to list dragonfly pods: %w", err)
 			}
 
-			masterCandidate := selectMasterCandidate(allPods.Items, func(p *corev1.Pod) bool {
-				ready, err := dfi.isPodReady(ctx, p)
-				if err != nil {
-					log.Error(err, "failed to check readiness for candidate", "pod", p.Name)
-					return false
-				}
-				return ready
-			}, func(p *corev1.Pod) MasterCandidate {
-				return dfi.getMasterCandidate(ctx, p)
-			})
+			masterCandidate := takeoverTarget
+			if masterCandidate == nil {
+				masterCandidate = selectMasterCandidate(allPods.Items, func(p *corev1.Pod) bool {
+					ready, err := dfi.isPodReady(ctx, p)
+					if err != nil {
+						log.Error(err, "failed to check readiness for candidate", "pod", p.Name)
+						return false
+					}
+					return ready
+				}, func(p *corev1.Pod) MasterCandidate {
+					return dfi.getMasterCandidate(ctx, p)
+				})
+			}
 			if masterCandidate == nil {
 				log.Info("no healthy pod available to set up a master")
 				if dfiStatus := dfi.getStatus(); dfiStatus.Phase == PhaseReady || dfiStatus.Phase == PhaseReadyOld {
