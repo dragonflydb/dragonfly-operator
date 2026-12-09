@@ -34,6 +34,20 @@ const (
 
 	DragonflyContainerName = "dragonfly"
 
+	// PreStopDelaySeconds keeps a terminating Dragonfly serving, and its replication
+	// link up, until the operator has handed the master over with REPLTAKEOVER: a role
+	// probe of at most 2s plus REPLTAKEOVER's 5s timeout, with headroom for the
+	// reconcile. The hook runs inside the container, so it ends as soon as the
+	// taken-over master exits. It execs `sleep`, which the image must provide, and it
+	// delays the deletion of every other pod, replicas included, by up to this long.
+	PreStopDelaySeconds = 10
+
+	// DefaultTerminationGracePeriodSeconds is the Kubernetes default of 30s plus the
+	// preStop delay, so Dragonfly keeps its full budget for the shutdown snapshot. It
+	// applies when spec.terminationGracePeriodSeconds is unset; a value set there is the
+	// whole budget, preStop delay included, as Kubernetes counts it.
+	DefaultTerminationGracePeriodSeconds = 30 + PreStopDelaySeconds
+
 	AclVolumeName = "dragonfly-acl"
 	AclDir        = "/var/lib/dragonfly"
 	AclFileName   = "dragonfly.acl"
