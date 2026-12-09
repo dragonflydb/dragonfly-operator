@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	dfv1alpha1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
@@ -55,6 +57,10 @@ const (
 	// terminatingMasterProbeTimeout bounds the role probe of a terminating master, so a
 	// master on a lost node delays the promotion fallback by at most this long.
 	terminatingMasterProbeTimeout = 2 * time.Second
+	// fenceConfirmWindow bounds how long the fence waits for a shut down master to stop
+	// answering, and fenceRetryInterval how soon an unconfirmed fence is retried.
+	fenceConfirmWindow = 1 * time.Second
+	fenceRetryInterval = 500 * time.Millisecond
 	// candidateRetryInterval is how soon a failover that lost its candidate chooses again.
 	candidateRetryInterval = 200 * time.Millisecond
 )
@@ -1261,12 +1267,14 @@ func (dfi *DragonflyInstance) updatedMaster(ctx context.Context, oldMaster *core
 // the replica has applied its whole journal, so writes the old master acknowledged
 // survive, unlike SLAVE OF NO ONE on a replica that may lag. It returns false without
 // an error when no master is left to hand over from, for example after a node loss.
-// Once REPLTAKEOVER succeeded it returns true, with an error if the metadata update
-// after it failed.
-func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context) (bool, error) {
+// When it does not take over although the terminating master answered as master, it
+// returns that master, so the caller can fence it before promoting a replica. Once
+// REPLTAKEOVER succeeded it returns true, with an error if the metadata update after
+// it failed.
+func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context) (bool, *corev1.Pod, error) {
 	pods, err := dfi.getPods(ctx)
 	if err != nil {
-		return false, fmt.Errorf("failed to list dragonfly pods: %w", err)
+		return false, nil, fmt.Errorf("failed to list dragonfly pods: %w", err)
 	}
 
 	var oldMaster *corev1.Pod
@@ -1281,12 +1289,12 @@ func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context)
 		}
 	}
 	if oldMaster == nil || len(replicas) == 0 {
-		return false, nil
+		return false, nil, nil
 	}
 
 	if !dfi.servesAsMaster(ctx, oldMaster) {
 		dfi.log.Info("terminating master does not serve as master, nothing to take over", "pod", oldMaster.Name)
-		return false, nil
+		return false, nil, nil
 	}
 
 	newMaster := selectMasterCandidate(replicas, func(pod *corev1.Pod) bool {
@@ -1303,19 +1311,19 @@ func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context)
 	})
 	if newMaster == nil {
 		dfi.log.Info("no stable replica follows the terminating master", "pod", oldMaster.Name)
-		return false, nil
+		return false, oldMaster, nil
 	}
 
 	if !dfi.stillEligible(ctx, newMaster) {
-		return false, errCandidateGone
+		return false, nil, errCandidateGone
 	}
 	dfi.log.Info("master is terminating, handing over with REPLTAKEOVER", "master", oldMaster.Name, "replica", newMaster.Name)
 	if err = dfi.runReplTakeover(ctx, newMaster); err != nil {
-		return false, err
+		return false, oldMaster, err
 	}
 
 	// newMaster holds the role from here on; a failure below only leaves metadata behind.
-	return true, dfi.completeHandover(ctx, newMaster, oldMaster)
+	return true, nil, dfi.completeHandover(ctx, newMaster, oldMaster)
 }
 
 // errCandidateGone means the pod chosen for promotion started terminating or was
@@ -1354,6 +1362,51 @@ func (dfi *DragonflyInstance) followsLive(ctx context.Context, pod *corev1.Pod, 
 		data["master_link_status"] == "up", nil
 }
 
+// fenceTerminatingMaster shuts down a terminating master that still serves as master,
+// right before the operator promotes a replica with SLAVE OF NO ONE. Without it, the
+// old master keeps acknowledging writes on its open client connections until kubelet
+// sends SIGTERM after the preStop delay, and the promoted replica never sees them.
+// SHUTDOWN closes every client connection before Dragonfly saves its snapshot and
+// exits, so no write is acknowledged after the reply. REPLICAOF is not an option
+// before the promotion, because Dragonfly refuses to replicate from a replica, and
+// CLIENT PAUSE WRITE only delays the writes until the pause ends. Writes the old
+// master acknowledged before the fence but had not streamed to the replica are still
+// lost; that is the cost of promoting without REPLTAKEOVER.
+//
+// It returns nil only once the old master no longer answers as master: the connection
+// is refused, the probe times out or it reports another role.
+func (dfi *DragonflyInstance) fenceTerminatingMaster(ctx context.Context, pod *corev1.Pod) error {
+	if !dfi.servesAsMaster(ctx, pod) {
+		dfi.log.Info("terminating master no longer serves as master, no fence needed", "pod", pod.Name)
+		return nil
+	}
+
+	dfi.log.Info("shutting down the terminating master before promoting a replica", "pod", pod.Name)
+	shutdownCtx, cancel := context.WithTimeout(ctx, terminatingMasterProbeTimeout)
+	// go-redis's Shutdown reports an OK reply as an error, so send the command raw.
+	resp, err := dfi.getRedisClient(pod.Status.PodIP).Do(shutdownCtx, "shutdown").Result()
+	cancel()
+	if err != nil && !isConnectionClosed(err) {
+		dfi.log.Info("SHUTDOWN on the terminating master failed", "pod", pod.Name, "error", err)
+	} else if err == nil && resp != "OK" {
+		dfi.log.Info("SHUTDOWN on the terminating master did not reply OK", "pod", pod.Name, "response", resp)
+	}
+
+	// The reply can arrive before Dragonfly closes its listeners, so confirm the stop.
+	deadline := time.Now().Add(fenceConfirmWindow)
+	for dfi.servesAsMaster(ctx, pod) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("terminating master %s still serves as master after SHUTDOWN", pod.Name)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fenceConfirmWindow / 10):
+		}
+	}
+	return nil
+}
+
 // servesAsMaster reports whether pod answers a role probe as master within
 // terminatingMasterProbeTimeout.
 func (dfi *DragonflyInstance) servesAsMaster(ctx context.Context, pod *corev1.Pod) bool {
@@ -1361,6 +1414,12 @@ func (dfi *DragonflyInstance) servesAsMaster(ctx context.Context, pod *corev1.Po
 	defer cancel()
 	role, err := dfi.getRedisRole(probeCtx, pod)
 	return err == nil && role == resources.Master
+}
+
+// isConnectionClosed reports whether err means the server closed the connection,
+// which is how a SHUTDOWN can end before its reply arrives.
+func isConnectionClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
 }
 
 // replTakeover runs the replTakeOver on the given replica pod

@@ -176,10 +176,13 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 	log := log.FromContext(ctx)
 
 	// A master that is terminating but still serving, as during a node drain, hands over
-	// without losing acknowledged writes. Promotion below is the fallback for a lost master
-	// and for a live one that could not hand over.
+	// without losing acknowledged writes. Promotion below is the fallback for a lost master,
+	// and for a live one that could not hand over (liveMaster), which it fences first.
+	var liveMaster *corev1.Pod
 	if errors.Is(masterErr, ErrNoHealthyMaster) {
-		tookOver, takeoverErr := dfi.takeOverFromTerminatingMaster(ctx)
+		var tookOver bool
+		var takeoverErr error
+		tookOver, liveMaster, takeoverErr = dfi.takeOverFromTerminatingMaster(ctx)
 		switch {
 		case tookOver && takeoverErr != nil:
 			// The replica is master now and the old master is shut down; only metadata is
@@ -196,8 +199,15 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 		}
 	}
 
-	if errors.Is(masterErr, ErrIncorrectMasters) || errors.Is(masterErr, ErrNoHealthyMaster) {
+	switch {
+	case errors.Is(masterErr, ErrIncorrectMasters):
 		if err := dfi.deleteMasterRoleLabels(ctx, nil); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to delete master role label: %w", err)
+		}
+	case errors.Is(masterErr, ErrNoHealthyMaster):
+		// A terminating master keeps its label until a replica is promoted: the label
+		// names the pod to fence, also when the promotion is retried.
+		if err := dfi.deleteMasterRoleLabels(ctx, isTerminating); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to delete master role label: %w", err)
 		}
 	}
@@ -230,6 +240,11 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
+	// Fence only once a candidate exists, so a master that cannot be replaced keeps serving.
+	if liveMaster != nil && liveMaster.Name != master.Name && !r.fenced(ctx, dfi, liveMaster) {
+		return ctrl.Result{RequeueAfter: fenceRetryInterval}, nil
+	}
+
 	if !dfi.stillEligible(ctx, master) {
 		return ctrl.Result{RequeueAfter: candidateRetryInterval}, nil
 	}
@@ -240,6 +255,9 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 			return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to configure replication: %w", err)
+	}
+	if err = dfi.deleteMasterRoleLabels(ctx, func(p *corev1.Pod) bool { return p.Name == master.Name }); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to delete the old master role label: %w", err)
 	}
 	// Replication was just configured. Return and let the next reconciliation
 	// work with fresh pod data (the pod now has updated labels).
@@ -252,6 +270,27 @@ func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *Drago
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// fenced shuts down the terminating liveMaster and reports whether a replica may be
+// promoted: only once the old master no longer answers as master (connection refused,
+// probe timeout or another role). A promotion while the old master still serves would
+// let it ack writes the new master never sees, so the caller retries the fence instead.
+//
+// There is no deadline: a master that keeps answering as master, even after kubelet's
+// SIGTERM, is fenced again on every retry and the promotion waits until it stops, at
+// the latest when kubelet kills it at the end of its termination grace period
+// (resources.DefaultTerminationGracePeriodSeconds unless the spec sets one). That
+// trades availability for safety: the old master keeps acking writes on its open
+// connections meanwhile, but new connections may find no master for up to that long.
+// Two masters are never served.
+func (r *DfPodLifeCycleReconciler) fenced(ctx context.Context, dfi *DragonflyInstance, liveMaster *corev1.Pod) bool {
+	err := dfi.fenceTerminatingMaster(ctx, liveMaster)
+	if err == nil {
+		return true
+	}
+	log.FromContext(ctx).Info("terminating master still serves as master, retrying the fence before promoting", "pod", liveMaster.Name, "error", err)
+	return false
 }
 
 // SetupWithManager sets up the controller with the Manager.

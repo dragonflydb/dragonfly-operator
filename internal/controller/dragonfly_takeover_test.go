@@ -196,6 +196,115 @@ func TestPodLifecycleTakeoverRequiresLiveReplicationSource(t *testing.T) {
 	assert.NotContains(t, replica.list(), "repltakeover 5", "the replica does not follow the terminating master")
 }
 
+// When no replica can take over, for example because its replication link broke, the
+// operator promotes one with SLAVE OF NO ONE. The terminating master would keep
+// acknowledging writes on its open connections until SIGTERM, so it is shut down
+// first, and nothing it acknowledges after the promotion can be lost.
+func TestPodLifecycleFencesLiveMasterBeforePromotion(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, false, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+
+	assert.NotContains(t, strings.Join(replica.list(), "\n"), "repltakeover")
+	shutdownAt, promoteAt := master.seq("shutdown"), replica.seq("slaveof no one")
+	require.NotZero(t, shutdownAt, "the live master must be shut down")
+	require.NotZero(t, promoteAt, "the replica must be promoted")
+	assert.Less(t, shutdownAt, promoteAt, "the old master must stop acknowledging writes before the replica becomes master")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+}
+
+// A failed REPLTAKEOVER leaves the old master serving as master, so it is fenced
+// before the fallback promotion too.
+func TestPodLifecycleFencesLiveMasterAfterFailedTakeover(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, true, 42)
+	replica.reply("repltakeover 5", "-ERR Couldn't execute takeover\r\n")
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+
+	require.NotZero(t, replica.seq("repltakeover 5"))
+	shutdownAt, promoteAt := master.seq("shutdown"), replica.seq("slaveof no one")
+	require.NotZero(t, shutdownAt)
+	require.NotZero(t, promoteAt)
+	assert.Less(t, shutdownAt, promoteAt)
+}
+
+// Promoting while the old master still serves recreates the window in which it acks
+// writes the new master never sees. While the preStop window runs, a fence that did
+// not stop the old master is retried, and the old master keeps its label so the retry
+// still knows which pod to fence.
+func TestPodLifecycleRetriesFenceUntilMasterStops(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	master.set(func(d *fakeDragonfly) { d.ignoreShutdown = true })
+	replica := dfs.replica(testReplicaIP, testMasterIP, false, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+
+	result, err := env.reconcile(t)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter, "the fence must be retried")
+	assert.NotZero(t, master.seq("shutdown"))
+	assert.NotContains(t, replica.list(), "slaveof no one", "no promotion while the old master still serves")
+	assert.Equal(t, resources.Master, env.pod(t, env.master).Labels[resources.RoleLabelKey], "the fencing target must keep its label")
+
+	master.set(func(d *fakeDragonfly) { d.ignoreShutdown = false })
+	_, err = env.reconcile(t)
+	require.NoError(t, err)
+	assert.Contains(t, replica.list(), "slaveof no one")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+	assert.NotContains(t, env.pod(t, env.master).Labels, resources.RoleLabelKey, "the old master loses its label once the replica is promoted")
+}
+
+// The preStop window is over, but that does not prove kubelet's SIGTERM reached the old
+// master: as long as it answers as master, the operator keeps fencing and does not
+// promote. It promotes once the old master stops.
+func TestPodLifecycleKeepsFencingAfterPreStopWindow(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	master.set(func(d *fakeDragonfly) { d.ignoreShutdown = true })
+	replica := dfs.replica(testReplicaIP, testMasterIP, false, 42)
+	// Deleted 15 s ago: the 10 s preStop window is over.
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP}, deletedAgo(15*time.Second))
+
+	for range 2 {
+		result, err := env.reconcile(t)
+		require.NoError(t, err)
+		assert.NotZero(t, result.RequeueAfter, "the fence must be retried")
+	}
+	assert.NotContains(t, replica.list(), "slaveof no one", "no promotion while the old master answers as master")
+	assert.GreaterOrEqual(t, count(master.list(), "shutdown"), 2)
+
+	master.stop()
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+	assert.Contains(t, replica.list(), "slaveof no one")
+}
+
+// Without a replica that can be promoted, the terminating master stays up: it holds
+// the only copy of the data until kubelet stops it.
+func TestPodLifecycleKeepsLiveMasterWithoutCandidate(t *testing.T) {
+	dfs := newFakeCluster(t)
+	master := dfs.master(testMasterIP)
+	dfs.replica(testReplicaIP, testMasterIP, false, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+	replica := env.replicas[0]
+	replica.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionFalse}}
+	replica.Status.ContainerStatuses[0].Ready = false
+	require.NoError(t, env.c.Status().Update(t.Context(), replica))
+
+	_, err := env.reconcile(t)
+	require.NoError(t, err)
+
+	assert.NotContains(t, master.list(), "shutdown")
+}
+
 // takeoverEnv is a Dragonfly with a drained, terminating master pod and its
 // replica pods in a fake API server.
 type takeoverEnv struct {
