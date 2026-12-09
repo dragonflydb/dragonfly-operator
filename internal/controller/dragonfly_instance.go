@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -81,6 +82,25 @@ type DragonflyInstance struct {
 	eventRecorder         record.EventRecorder
 	defaultDragonflyImage string
 	redisClients          map[string]*redis.Client
+}
+
+// topologyLocks holds one mutex per Dragonfly instance, keyed by namespaced name.
+var topologyLocks sync.Map
+
+// lockTopology serializes the operator's topology changes for one Dragonfly
+// instance: the pod lifecycle controller (failover and replica configuration) and the
+// rolling update in the Dragonfly controller run in the same process and would
+// otherwise pick, reconfigure or delete the same pods concurrently. It returns the
+// unlock function.
+func lockTopology(df *dfv1alpha1.Dragonfly) func() {
+	return lockTopologyKey(client.ObjectKeyFromObject(df))
+}
+
+// lockTopologyKey is lockTopology for the Dragonfly instance named key.
+func lockTopologyKey(key client.ObjectKey) func() {
+	mu, _ := topologyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	return mu.(*sync.Mutex).Unlock
 }
 
 // getRedisClient returns a cached Redis client for the given pod IP, creating

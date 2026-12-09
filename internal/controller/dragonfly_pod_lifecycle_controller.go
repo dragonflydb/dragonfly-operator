@@ -62,10 +62,18 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	dfi, err := r.getDragonflyInstance(ctx, types.NamespacedName{
-		Name:      dfName,
-		Namespace: pod.Namespace,
-	}, log)
+	dfKey := types.NamespacedName{Name: dfName, Namespace: pod.Namespace}
+	// Every reconcile of the instance's pods runs under its topology lock, not only the
+	// failover: the rolling update holds the lock across its REPLTAKEOVER and relabelling,
+	// and this reconcile would otherwise act on the half-done handover, for example
+	// promote the labeled old master that already answers as replica.
+	defer lockTopologyKey(dfKey)()
+	// The pod and the instance may have changed while this reconcile waited for the lock.
+	if err = r.Client.Get(ctx, req.NamespacedName, &pod); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(fmt.Errorf("failed to get pod: %w", err))
+	}
+
+	dfi, err := r.getDragonflyInstance(ctx, dfKey, log)
 	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(fmt.Errorf("failed to get dragonfly instance: %w", err))
 	}
@@ -171,7 +179,7 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // replaceMaster hands the master role to another pod when the labeled master is
 // missing, unhealthy or not unique. pod and podReady describe the pod whose event
-// triggered the reconcile.
+// triggered the reconcile. The caller holds the instance's topology lock.
 func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *DragonflyInstance, masterErr error, pod *corev1.Pod, podReady bool) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
 

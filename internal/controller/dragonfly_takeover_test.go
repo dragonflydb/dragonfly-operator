@@ -301,6 +301,62 @@ func TestPodLifecycleSkipsCandidateThatStartsTerminating(t *testing.T) {
 	assert.Equal(t, resources.Master, env.pod(t, env.replicas[1]).Labels[resources.RoleLabelKey])
 }
 
+// Failover and rolling update change the topology of one instance one at a time: a
+// failover waits while the rolling update holds the instance's topology lock.
+func TestPodLifecycleWaitsForTopologyLock(t *testing.T) {
+	dfs := newFakeCluster(t)
+	dfs.master(testMasterIP)
+	replica := dfs.replica(testReplicaIP, testMasterIP, true, 42)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP})
+
+	unlock := lockTopology(env.df)
+	done := make(chan error)
+	go func() {
+		_, err := env.reconcile(t)
+		done <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	assert.NotContains(t, replica.list(), "repltakeover 5", "no takeover while another topology change runs")
+	unlock()
+	require.NoError(t, <-done)
+	assert.Contains(t, replica.list(), "repltakeover 5")
+}
+
+// The rolling update ran REPLTAKEOVER and has not relabelled the pods yet: the pod
+// labeled master already answers as replica. An ordinary lifecycle reconcile must wait
+// for the rolling update's topology lock instead of "repairing" that state by
+// promoting the old master back.
+func TestPodLifecycleReplicaReconcileWaitsForTopologyLock(t *testing.T) {
+	dfs := newFakeCluster(t)
+	oldMaster := dfs.replica(testMasterIP, testReplicaIP, true, 42)
+	dfs.master(testReplicaIP)
+	env := newTakeoverEnv(t, testMasterIP, []string{testReplicaIP}, notTerminating())
+
+	unlock := lockTopology(env.df)
+	done := make(chan error)
+	go func() {
+		_, err := env.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(env.replicas[0])})
+		done <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	assert.NotContains(t, oldMaster.list(), "slaveof no one", "no replication change while the rolling update holds the lock")
+
+	// The rolling update finishes its handover, then releases the lock.
+	newMaster := env.pod(t, env.replicas[0])
+	newMaster.Labels[resources.RoleLabelKey] = resources.Master
+	newMaster.Annotations[resources.MasterIpAnnotationKey] = testReplicaIP
+	require.NoError(t, env.c.Update(t.Context(), newMaster))
+	old := env.pod(t, env.master)
+	old.Labels[resources.RoleLabelKey] = resources.Replica
+	old.Annotations = map[string]string{resources.MasterIpAnnotationKey: testReplicaIP}
+	require.NoError(t, env.c.Update(t.Context(), old))
+	unlock()
+
+	require.NoError(t, <-done)
+	assert.NotContains(t, oldMaster.list(), "slaveof no one", "the old master must not be promoted back")
+	assert.Equal(t, resources.Master, env.pod(t, env.replicas[0]).Labels[resources.RoleLabelKey])
+}
+
 // After a node loss the terminating master no longer answers, so nothing can be
 // handed over and the operator promotes the replica as before.
 func TestPodLifecyclePromotesWhenTerminatingMasterIsGone(t *testing.T) {
