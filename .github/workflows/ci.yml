@@ -88,6 +88,8 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ghcr.io/dragonflydb/operator:${{ github.ref_name }}
+          build-args: |
+            AUTHSIDECARVERSION=${{ github.ref_name }}
           platforms: |
             linux/amd64
             linux/arm64

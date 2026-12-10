@@ -4,8 +4,6 @@ import (
 	"fmt"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"os"
-	"regexp"
 	"testing"
 	"time"
 
@@ -632,17 +630,6 @@ func TestGenerateDragonflyResources_LDAPDefaultImage(t *testing.T) {
 	sidecar := findContainer(findStatefulSet(objs), AuthSidecarContainerName)
 	require.NotNil(t, sidecar)
 	assert.Equal(t, "ghcr.io/dragonflydb/operator-auth-sidecar:"+AuthSidecarVersion, sidecar.Image)
-}
-
-// The sidecar image is published under the operator release tag, so the default
-// tag has to follow the operator version, which the chart's appVersion records.
-func TestAuthSidecarVersion_MatchesOperatorVersion(t *testing.T) {
-	raw, err := os.ReadFile("../../charts/dragonfly-operator/Chart.yaml")
-	require.NoError(t, err)
-
-	match := regexp.MustCompile(`(?m)^appVersion:\s*"?([^"\s]+)"?`).FindSubmatch(raw)
-	require.NotNil(t, match, "appVersion not found in Chart.yaml")
-	assert.Equal(t, string(match[1]), AuthSidecarVersion)
 }
 
 func TestGenerateDragonflyResources_LDAPOptionalSettings(t *testing.T) {
