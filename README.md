@@ -25,7 +25,7 @@ Make sure to have your Kubernetes cluster up and running. Dragonfly Operator can
 
 ```sh
 # Install the CRD and Operator
-kubectl apply -f https://raw.githubusercontent.com/dragonflydb/dragonfly-operator/main/manifests/dragonfly-operator.yaml
+kubectl apply --server-side -f https://raw.githubusercontent.com/dragonflydb/dragonfly-operator/main/manifests/dragonfly-operator.yaml
 ```
 
 By default, the operator will be installed in the `dragonfly-operator-system` namespace.
@@ -158,6 +158,41 @@ To authenticate by LDAP group instead of by username, set `groupMappings`. The s
 ```
 
 `groupSearchBaseDN` is required with `groupMappings`, while `groupSearchFilter`, `groupSearchAttribute`, `groupSearchDNAttribute` and `groupSearchScope` are optional.
+
+To share the LDAP settings between Dragonfly instances, keep them in a Secret and reference it with `configFromSecret`. Every key of the Secret is set as an environment variable of the sidecar, so the keys are the sidecar settings rather than the spec field names:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dragonfly-ldap-config
+stringData:
+  LDAP_SERVERS: ldaps://ldap.example.org:636
+  LDAP_SEARCH_BIND_DN: cn=admin,dc=example,dc=org
+  LDAP_SEARCH_BIND_PASSWORD: admin-demo
+  LDAP_USER_SEARCH_BASE_DN: ou=people,dc=example,dc=org
+  LDAP_GROUP_SEARCH_BASE_DN: ou=groups,dc=example,dc=org
+  LDAP_GROUP_SEARCH_FILTER: (objectClass=groupOfNames)
+---
+apiVersion: dragonflydb.io/v1alpha1
+kind: Dragonfly
+metadata:
+  name: dragonfly-sample
+spec:
+  aclFromSecret:
+    name: dragonfly-acl
+    key: acl
+  authentication:
+    ldap:
+      configFromSecret:
+        name: dragonfly-ldap-config
+      groupMappings:
+        - groupDN: cn=admins,ou=groups,dc=example,dc=org
+          aclUser: admin
+```
+
+- The Secret must be in the namespace of the Dragonfly instance.
+- `servers`, `searchBindDN`, `searchBindPasswordFromSecret` and `userSearchBaseDN` are optional with `configFromSecret`. Fields set in the spec take precedence over the Secret.
 
 See [`config/samples/v1alpha1_dragonfly_ldap.yaml`](config/samples/v1alpha1_dragonfly_ldap.yaml) for a full example.
 
