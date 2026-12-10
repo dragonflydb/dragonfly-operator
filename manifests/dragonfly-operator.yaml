@@ -4707,6 +4707,345 @@ spec:
                     - key
                     type: object
                     x-kubernetes-map-type: atomic
+                  ldap:
+                    description: |-
+                      (Optional) Authenticate clients against an LDAP directory. The operator
+                      adds an auth sidecar container to every Dragonfly pod and makes Dragonfly
+                      delegate AUTH to it.
+                      Requires a Dragonfly image that supports the --auth_validate flags.
+                    properties:
+                      groupMappings:
+                        description: |-
+                          (Optional) Maps LDAP groups to Dragonfly ACL users. When set, a user is
+                          authenticated as the aclUser of the first mapping whose group it is a
+                          member of, and rejected when no mapping matches. When unset, the LDAP
+                          username is used as the ACL user.
+                        items:
+                          description: LDAPGroupMapping maps the members of an LDAP
+                            group to a Dragonfly ACL user.
+                          properties:
+                            aclUser:
+                              description: Dragonfly ACL user the members of the group
+                                are authenticated as.
+                              minLength: 1
+                              type: string
+                            groupDN:
+                              description: DN of the LDAP group.
+                              minLength: 1
+                              type: string
+                          required:
+                          - aclUser
+                          - groupDN
+                          type: object
+                        type: array
+                      groupSearchAttribute:
+                        description: |-
+                          (Optional) Group attribute compared with the DN of the user.
+                          Defaults to member.
+                        type: string
+                      groupSearchBaseDN:
+                        description: (Optional) Base DN of the group search. Required
+                          with groupMappings.
+                        type: string
+                      groupSearchDNAttribute:
+                        description: (Optional) Attribute holding the DN of a group
+                          entry. Defaults to entryDN.
+                        type: string
+                      groupSearchFilter:
+                        description: |-
+                          (Optional) LDAP filter that group entries must match.
+                          Defaults to (objectClass=*).
+                        type: string
+                      groupSearchScope:
+                        description: (Optional) Scope of the group search. Defaults
+                          to sub.
+                        enum:
+                        - base
+                        - one
+                        - sub
+                        type: string
+                      http:
+                        description: (Optional) Settings of the HTTP server Dragonfly
+                          sends AUTH requests to.
+                        properties:
+                          idleTimeout:
+                            description: |-
+                              (Optional) Time an idle keep-alive connection is kept open.
+                              Defaults to 10s.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be greater than zero
+                              rule: duration(self) > duration('0s')
+                          readHeaderTimeout:
+                            description: (Optional) Time allowed to read the request
+                              headers. Defaults to 5s.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be greater than zero
+                              rule: duration(self) > duration('0s')
+                          readTimeout:
+                            description: (Optional) Time allowed to read the whole
+                              request. Defaults to 10s.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be greater than zero
+                              rule: duration(self) > duration('0s')
+                          shutdownTimeout:
+                            description: |-
+                              (Optional) Time allowed for in-flight requests to finish on shutdown.
+                              Defaults to 10s.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be greater than zero
+                              rule: duration(self) > duration('0s')
+                          writeTimeout:
+                            description: (Optional) Time allowed to write the response.
+                              Defaults to 10s.
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be greater than zero
+                              rule: duration(self) > duration('0s')
+                        type: object
+                      image:
+                        description: |-
+                          (Optional) Image of the auth sidecar container. Defaults to the image
+                          published with the operator release,
+                          ghcr.io/dragonflydb/operator-auth-sidecar:<operator version>.
+                        type: string
+                      resources:
+                        description: (Optional) Auth sidecar container resource limits.
+                        properties:
+                          claims:
+                            description: |-
+                              Claims lists the names of resources, defined in spec.resourceClaims,
+                              that are used by this container.
+
+                              This field depends on the
+                              DynamicResourceAllocation feature gate.
+
+                              This field is immutable. It can only be set for containers.
+                            items:
+                              description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                              properties:
+                                name:
+                                  description: |-
+                                    Name must match the name of one entry in pod.spec.resourceClaims of
+                                    the Pod where this field is used. It makes that resource available
+                                    inside a container.
+                                  type: string
+                                request:
+                                  description: |-
+                                    Request is the name chosen for a request in the referenced claim.
+                                    If empty, everything from the claim is made available, otherwise
+                                    only the result of this request.
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          limits:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Limits describes the maximum amount of compute resources allowed.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                          requests:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Requests describes the minimum amount of compute resources required.
+                              If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                              otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                        type: object
+                      searchBindDN:
+                        description: DN the sidecar binds as to search for users and
+                          groups.
+                        minLength: 1
+                        type: string
+                      searchBindPasswordFromSecret:
+                        description: Password of searchBindDN, as a reference to a
+                          specific Secret key.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must
+                              be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must
+                              be defined
+                            type: boolean
+                        required:
+                        - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      servers:
+                        description: |-
+                          URLs of the LDAP servers, using the ldap:// or ldaps:// scheme.
+                          Exactly one server is supported.
+                        items:
+                          pattern: ^ldaps?://.+
+                          type: string
+                        maxItems: 1
+                        minItems: 1
+                        type: array
+                      timeoutConnection:
+                        description: (Optional) Timeout for connecting to the LDAP
+                          server. Defaults to 10s.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be greater than zero
+                          rule: duration(self) > duration('0s')
+                      timeoutLDAPOperation:
+                        description: (Optional) Time limit of an LDAP search, at least
+                          1s. Defaults to 10s.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be at least one second
+                          rule: duration(self) >= duration('1s')
+                      tlsCACertSecret:
+                        description: |-
+                          (Optional) PEM encoded CA certificate used to verify the LDAP server,
+                          as a reference to a specific Secret key. It is trusted in addition to
+                          the system roots.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must
+                              be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must
+                              be defined
+                            type: boolean
+                        required:
+                        - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      tlsCertSecret:
+                        description: |-
+                          (Optional) PEM encoded client certificate presented to the LDAP server,
+                          as a reference to a specific Secret key. Requires tlsKeySecret.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must
+                              be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must
+                              be defined
+                            type: boolean
+                        required:
+                        - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      tlsKeySecret:
+                        description: |-
+                          (Optional) PEM encoded private key of the client certificate, as a
+                          reference to a specific Secret key. Requires tlsCertSecret.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must
+                              be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must
+                              be defined
+                            type: boolean
+                        required:
+                        - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      useStartTLS:
+                        description: (Optional) Upgrade ldap:// connections with StartTLS.
+                        type: boolean
+                      userSearchAttribute:
+                        description: (Optional) Attribute compared with the username.
+                          Defaults to uid.
+                        type: string
+                      userSearchBaseDN:
+                        description: Base DN of the user search.
+                        minLength: 1
+                        type: string
+                      userSearchDNAttribute:
+                        description: (Optional) Attribute holding the DN of a user
+                          entry. Defaults to entryDN.
+                        type: string
+                      userSearchFilter:
+                        description: |-
+                          (Optional) LDAP filter that user entries must match.
+                          Defaults to (objectClass=*).
+                        type: string
+                      userSearchScope:
+                        description: (Optional) Scope of the user search. Defaults
+                          to sub.
+                        enum:
+                        - base
+                        - one
+                        - sub
+                        type: string
+                    required:
+                    - searchBindDN
+                    - searchBindPasswordFromSecret
+                    - servers
+                    - userSearchBaseDN
+                    type: object
+                    x-kubernetes-validations:
+                    - message: tlsCertSecret and tlsKeySecret must be set together
+                      rule: has(self.tlsCertSecret) == has(self.tlsKeySecret)
+                    - message: groupSearchBaseDN is required when groupMappings is
+                        set
+                      rule: '!has(self.groupMappings) || size(self.groupMappings)
+                        == 0 || (has(self.groupSearchBaseDN) && size(self.groupSearchBaseDN)
+                        > 0)'
                   passwordFromSecret:
                     description: (Optional) Dragonfly Password from Secret as a reference
                       to a specific key
@@ -6774,6 +7113,14 @@ spec:
               pdb:
                 description: (Optional) Dragonfly Pod Disruption Budget configuration
                 properties:
+                  enabled:
+                    description: |-
+                      (Optional) Whether the operator creates a PodDisruptionBudget for this
+                      instance. Defaults to true. Set false to manage disruption budgets
+                      outside the operator, for example one budget for the master pod and
+                      another for the replicas: the operator's budget selects every pod, and a
+                      pod selected by more than one budget cannot be evicted at all.
+                    type: boolean
                   maxUnavailable:
                     anyOf:
                     - type: integer
@@ -7387,6 +7734,14 @@ spec:
                         type: string
                     type: object
                 type: object
+              terminationGracePeriodSeconds:
+                description: |-
+                  (Optional) Duration in seconds the Dragonfly pod needs to terminate gracefully.
+                  Raise it when the shutdown snapshot of a large dataset needs more than the
+                  Kubernetes default of 30 seconds. Defaults to the Kubernetes default when unset.
+                format: int64
+                minimum: 0
+                type: integer
               tiering:
                 description: (Optional) Dragonfly SSD Tiering configuration
                 properties:
@@ -7819,9 +8174,9 @@ spec:
             x-kubernetes-validations:
             - message: podManagementPolicy is immutable; delete and recreate the Dragonfly
                 instance to change it
-              rule: '(has(self.podManagementPolicy) && self.podManagementPolicy !=
-                '''' ? self.podManagementPolicy : ''OrderedReady'') == (has(oldSelf.podManagementPolicy)
-                && oldSelf.podManagementPolicy != '''' ? oldSelf.podManagementPolicy
+              rule: '(has(self.podManagementPolicy) && size(self.podManagementPolicy)
+                > 0 ? self.podManagementPolicy : ''OrderedReady'') == (has(oldSelf.podManagementPolicy)
+                && size(oldSelf.podManagementPolicy) > 0 ? oldSelf.podManagementPolicy
                 : ''OrderedReady'')'
           status:
             description: DragonflyStatus defines the observed state of Dragonfly
