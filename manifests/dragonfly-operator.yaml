@@ -8541,7 +8541,7 @@ spec:
         - --leader-elect
         command:
         - /manager
-        image: docker.dragonflydb.io/dragonflydb/operator:v1.8.0
+        image: docker.dragonflydb.io/dragonflydb/operator:v1.9.0
         livenessProbe:
           httpGet:
             path: /healthz
