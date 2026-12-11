@@ -208,7 +208,8 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 					// every Dragonfly pod in the namespace from starting, whatever the
 					// instance is called. Nothing the kubelet injects can parse as a flag,
 					// so none of these variables are useful here.
-					EnableServiceLinks: ptr.To(false),
+					EnableServiceLinks:            ptr.To(false),
+					TerminationGracePeriodSeconds: ptr.To(int64(DefaultTerminationGracePeriodSeconds)),
 					Containers: []corev1.Container{
 						{
 							Name:  DragonflyContainerName,
@@ -261,6 +262,21 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 								PeriodSeconds:       10,
 								SuccessThreshold:    1,
 								TimeoutSeconds:      5,
+							},
+							// An exec sleep rather than the sleep action: it dies with the
+							// container, so a master that REPLTAKEOVER shut down terminates
+							// at once instead of waiting out the delay. It needs a `sleep`
+							// binary in the image: the official Dragonfly images have one, a
+							// distroless image does not, and the hook then fails and the pod
+							// stops at once, without the takeover window. Every deletion that
+							// does not shut Dragonfly down first, a replica during a rolling
+							// update or scale-down included, waits up to PreStopDelaySeconds.
+							Lifecycle: &corev1.Lifecycle{
+								PreStop: &corev1.LifecycleHandler{
+									Exec: &corev1.ExecAction{
+										Command: []string{"sleep", fmt.Sprintf("%d", PreStopDelaySeconds)},
+									},
+								},
 							},
 							ImagePullPolicy: df.Spec.ImagePullPolicy,
 						},

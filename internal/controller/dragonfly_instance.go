@@ -18,12 +18,16 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	dfv1alpha1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
@@ -51,6 +55,20 @@ const (
 	// locked down. It must stay below dragonflyReadTimeout so the operator receives
 	// the reply instead of giving up while the old master is still locked.
 	replTakeoverTimeout = 5 * time.Second
+	// terminatingMasterProbeTimeout bounds the role probe of a terminating master, so a
+	// master on a lost node delays the promotion fallback by at most this long.
+	terminatingMasterProbeTimeout = 2 * time.Second
+	// fenceConfirmWindow bounds how long the fence waits for a shut down master to stop
+	// answering, and fenceRetryInterval how soon an unconfirmed fence is retried.
+	fenceConfirmWindow = 1 * time.Second
+	fenceRetryInterval = 500 * time.Millisecond
+	// candidateRetryInterval is how soon a failover that lost its candidate chooses again.
+	candidateRetryInterval = 200 * time.Millisecond
+	// promotionClockSlack absorbs clock skew between nodes and the whole seconds of
+	// uptime_in_seconds when a promotion mark is compared with a process start. A pod is
+	// adopted only if its process started at least this long before the mark, so a
+	// restart close to the mark is never adopted; such a pod is elected over instead.
+	promotionClockSlack = 2 * time.Second
 )
 
 // DragonflyInstance is an abstraction over the `Dragonfly` CRD and provides methods to handle replication.
@@ -64,6 +82,25 @@ type DragonflyInstance struct {
 	eventRecorder         record.EventRecorder
 	defaultDragonflyImage string
 	redisClients          map[string]*redis.Client
+}
+
+// topologyLocks holds one mutex per Dragonfly instance, keyed by namespaced name.
+var topologyLocks sync.Map
+
+// lockTopology serializes the operator's topology changes for one Dragonfly
+// instance: the pod lifecycle controller (failover and replica configuration) and the
+// rolling update in the Dragonfly controller run in the same process and would
+// otherwise pick, reconfigure or delete the same pods concurrently. It returns the
+// unlock function.
+func lockTopology(df *dfv1alpha1.Dragonfly) func() {
+	return lockTopologyKey(client.ObjectKeyFromObject(df))
+}
+
+// lockTopologyKey is lockTopology for the Dragonfly instance named key.
+func lockTopologyKey(key client.ObjectKey) func() {
+	mu, _ := topologyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	return mu.(*sync.Mutex).Unlock
 }
 
 // getRedisClient returns a cached Redis client for the given pod IP, creating
@@ -81,6 +118,9 @@ func (dfi *DragonflyInstance) getRedisClient(podIP string) *redis.Client {
 		DialTimeout:  10 * time.Second,
 		ReadTimeout:  dragonflyReadTimeout,
 		WriteTimeout: 10 * time.Second,
+		// Without this, go-redis ignores context deadlines and a probe bounded by a
+		// short context waits out the full read timeout on an unresponsive pod.
+		ContextTimeoutEnabled: true,
 		// The reconciler requeues on failure; client retries only stall the worker.
 		MaxRetries:    -1,
 		DialerRetries: 1,
@@ -530,6 +570,7 @@ func (dfi *DragonflyInstance) replicaOf(ctx context.Context, pod *corev1.Pod, ma
 		pod.Annotations = make(map[string]string)
 	}
 	pod.Annotations[resources.MasterIpAnnotationKey] = masterIp
+	clearPromotionMark(pod)
 
 	// for compatibility, to be removed in future version
 	ip := net.ParseIP(masterIp)
@@ -563,10 +604,16 @@ func (dfi *DragonflyInstance) replicaOfNoOne(ctx context.Context, pod *corev1.Po
 		return fmt.Errorf("response of `SLAVE OF NO ONE` on master is not OK: %s", resp)
 	}
 
+	return dfi.labelAsMaster(ctx, pod)
+}
+
+// labelAsMaster records that pod serves as master: it sets the snapshot schedule if
+// only the master snapshots, labels the pod master and clears the promotion mark.
+func (dfi *DragonflyInstance) labelAsMaster(ctx context.Context, pod *corev1.Pod) error {
 	if dfi.df.Spec.Snapshot != nil && dfi.df.Spec.Snapshot.EnableOnMasterOnly {
 		dfi.log.Info("setting snapshot cron schedule on master", "pod", pod.Name)
 		cron := dfi.df.Spec.Snapshot.Cron
-		if _, err := redisClient.ConfigSet(ctx, "snapshot_cron", cron).Result(); err != nil {
+		if _, err := dfi.getRedisClient(pod.Status.PodIP).ConfigSet(ctx, "snapshot_cron", cron).Result(); err != nil {
 			return fmt.Errorf("failed to set snapshot_cron on master %s: %w", pod.Name, err)
 		}
 	}
@@ -582,9 +629,170 @@ func (dfi *DragonflyInstance) replicaOfNoOne(ctx context.Context, pod *corev1.Po
 		pod.Annotations = make(map[string]string)
 	}
 	pod.Annotations[resources.MasterIpAnnotationKey] = masterIp
+	clearPromotionMark(pod)
 
 	if err := dfi.client.Patch(ctx, pod, patch); err != nil {
+		return fmt.Errorf("failed to update the role label on the pod: %w", err)
+	}
+
+	return nil
+}
+
+// markPromoting records on pod that the operator is about to promote it, before it
+// runs REPLTAKEOVER or SLAVE OF NO ONE (see resources.PromotingFromAnnotationKey). The
+// mark names the pod's current container and the time it was written, so a restart of
+// the pod after this point voids it (see findPromotedReplica).
+func (dfi *DragonflyInstance) markPromoting(ctx context.Context, pod *corev1.Pod, from string) error {
+	patch := client.MergeFrom(pod.DeepCopy())
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[resources.PromotingFromAnnotationKey] = from
+	pod.Annotations[resources.PromotingContainerAnnotationKey] = dragonflyContainerID(pod)
+	pod.Annotations[resources.PromotingSinceAnnotationKey] = time.Now().UTC().Format(time.RFC3339Nano)
+	if err := dfi.client.Patch(ctx, pod, patch); err != nil {
+		return fmt.Errorf("failed to mark pod %s for promotion: %w", pod.Name, err)
+	}
+	return nil
+}
+
+// clearPromotionMark removes the promotion mark from pod's annotations.
+func clearPromotionMark(pod *corev1.Pod) {
+	delete(pod.Annotations, resources.PromotingFromAnnotationKey)
+	delete(pod.Annotations, resources.PromotingContainerAnnotationKey)
+	delete(pod.Annotations, resources.PromotingSinceAnnotationKey)
+}
+
+// findPromotedReplica returns the pod that the operator marked for promotion and
+// that already serves as master, as after a REPLTAKEOVER or SLAVE OF NO ONE whose
+// metadata update failed or was cut short by an operator restart. It returns nil
+// unless exactly one such pod exists.
+//
+// A pod that restarted empty also answers as master, which is why only a marked pod
+// still running the marked incarnation is adopted: the same dragonfly container, and
+// a Dragonfly process that started before the mark (by its live uptime, which also
+// catches a restart the cached pod status does not show yet).
+//
+// A marked pod of that incarnation that is ready but cannot be probed may already be
+// master, and an election in its place could promote a stale replica, so the probe
+// error is returned and the caller retries instead of electing. This blocks failover
+// while such a pod is unreachable but still reported ready; once Kubernetes reports it
+// not ready (a lost node: about 40 s), it is skipped and the election goes ahead.
+func (dfi *DragonflyInstance) findPromotedReplica(ctx context.Context) (*corev1.Pod, error) {
+	pods, err := dfi.getPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list dragonfly pods: %w", err)
+	}
+
+	var promoted []*corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if _, marked := pod.Annotations[resources.PromotingFromAnnotationKey]; !marked || isMaster(pod) {
+			continue
+		}
+		since, err := time.Parse(time.RFC3339Nano, pod.Annotations[resources.PromotingSinceAnnotationKey])
+		container := pod.Annotations[resources.PromotingContainerAnnotationKey]
+		if err != nil || container == "" || container != dragonflyContainerID(pod) {
+			dfi.log.Info("pod marked for promotion runs another container than the marked one, not adopting it", "pod", pod.Name)
+			continue
+		}
+		ready, err := dfi.isPodReady(ctx, pod)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check pod %s marked for promotion: %w", pod.Name, err)
+		}
+		if !ready {
+			continue
+		}
+		role, started, err := dfi.roleAndStart(ctx, pod)
+		if err != nil {
+			return nil, fmt.Errorf("failed to probe pod %s marked for promotion: %w", pod.Name, err)
+		}
+		if role != resources.Master {
+			continue
+		}
+		if !started.Before(since.Add(-promotionClockSlack)) {
+			dfi.log.Info("pod marked for promotion restarted after the mark, not adopting it", "pod", pod.Name, "started", started, "marked", since)
+			continue
+		}
+		promoted = append(promoted, pod)
+	}
+	if len(promoted) > 1 {
+		dfi.log.Info("more than one pod marked for promotion serves as master, electing instead", "count", len(promoted))
+		return nil, nil
+	}
+	if len(promoted) == 0 {
+		return nil, nil
+	}
+	return promoted[0], nil
+}
+
+// roleAndStart probes pod's replication role and estimates when its Dragonfly process
+// started, from INFO server's uptime_in_seconds, within terminatingMasterProbeTimeout.
+func (dfi *DragonflyInstance) roleAndStart(ctx context.Context, pod *corev1.Pod) (string, time.Time, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, terminatingMasterProbeTimeout)
+	defer cancel()
+	role, err := dfi.getRedisRole(probeCtx, pod)
+	if err != nil || role != resources.Master {
+		return role, time.Time{}, err
+	}
+	info, err := dfi.getRedisClient(pod.Status.PodIP).Info(probeCtx, "server").Result()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	uptime, err := strconv.ParseInt(parseInfoToMap(info)["uptime_in_seconds"], 10, 64)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("no uptime in INFO server of pod %s: %w", pod.Name, err)
+	}
+	return role, time.Now().Add(-time.Duration(uptime) * time.Second), nil
+}
+
+// completeHandover finishes a handover to newMaster, which already serves as master:
+// it labels newMaster, deletes oldMaster if given, marks the instance ready and points
+// every other ready pod at newMaster.
+func (dfi *DragonflyInstance) completeHandover(ctx context.Context, newMaster, oldMaster *corev1.Pod) error {
+	if err := dfi.labelAsMaster(ctx, newMaster); err != nil {
 		return err
+	}
+
+	if oldMaster != nil {
+		// The old master is usually terminating already; this only makes sure it goes.
+		dfi.log.Info("deleting old master", "pod", oldMaster.Name)
+		if err := dfi.deletePod(ctx, oldMaster); err != nil {
+			return fmt.Errorf("failed to delete pod: %w", err)
+		}
+	}
+
+	status := dfi.getStatus()
+	status.Phase = PhaseReady
+	if err := dfi.patchStatus(ctx, status); err != nil {
+		return fmt.Errorf("failed to update the dragonfly status: %w", err)
+	}
+
+	if dfi.df.Spec.EnableReplicationReadinessGate {
+		if err := dfi.patchReplicationReadyCondition(ctx, newMaster, true); err != nil {
+			return fmt.Errorf("failed to patch replication ready condition on master: %w", err)
+		}
+	}
+
+	if err := dfi.deleteMasterRoleLabels(ctx, func(p *corev1.Pod) bool { return p.Name == newMaster.Name }); err != nil {
+		return fmt.Errorf("failed to delete the old master role label: %w", err)
+	}
+
+	pods, err := dfi.getPods(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list dragonfly pods: %w", err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Name == newMaster.Name {
+			continue
+		}
+		if ready, readyErr := dfi.isPodReady(ctx, pod); readyErr != nil || !ready {
+			continue
+		}
+		if err = dfi.configureReplica(ctx, pod, newMaster.Status.PodIP); err != nil {
+			return fmt.Errorf("failed to configure pod as replica: %w", err)
+		}
 	}
 
 	return nil
@@ -996,15 +1204,16 @@ func (dfi *DragonflyInstance) detectRollingUpdate(ctx context.Context) (dfv1alph
 	return status, nil
 }
 
-// deleteMasterRoleLabel deletes the role label from the pods
-func (dfi *DragonflyInstance) deleteMasterRoleLabel(ctx context.Context) error {
+// deleteMasterRoleLabels deletes the master role label from every pod for which
+// keep is nil or false.
+func (dfi *DragonflyInstance) deleteMasterRoleLabels(ctx context.Context, keep func(*corev1.Pod) bool) error {
 	pods, err := dfi.getPods(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get dragonfly pods: %w", err)
 	}
 
 	for _, pod := range pods.Items {
-		if isMaster(&pod) {
+		if isMaster(&pod) && (keep == nil || !keep(&pod)) {
 			if err = dfi.deleteRoleLabel(ctx, &pod); err != nil {
 				return err
 			}
@@ -1187,51 +1396,204 @@ func (dfi *DragonflyInstance) updatedMaster(ctx context.Context, oldMaster *core
 	return nil
 }
 
-// replTakeover runs the replTakeOver on the given replica pod
-func (dfi *DragonflyInstance) replTakeover(ctx context.Context, newMaster *corev1.Pod, oldMaster *corev1.Pod) error {
-	dfi.log.Info("running REPLTAKEOVER on replica", "pod", newMaster.Name)
-
-	redisClient := dfi.getRedisClient(newMaster.Status.PodIP)
-
-	// REPLTAKEOVER takes its timeout in seconds.
-	timeoutSeconds := strconv.Itoa(int(replTakeoverTimeout.Seconds()))
-	resp, err := redisClient.Do(ctx, "repltakeover", timeoutSeconds).Result()
+// takeOverFromTerminatingMaster hands the master role to the most caught-up stable
+// replica with REPLTAKEOVER when the labeled master is terminating but still serves
+// as master, as during a node drain. REPLTAKEOVER locks the old master and waits until
+// the replica has applied its whole journal, so writes the old master acknowledged
+// survive, unlike SLAVE OF NO ONE on a replica that may lag. It returns false without
+// an error when no master is left to hand over from, for example after a node loss.
+// When it does not take over although the terminating master answered as master, it
+// returns that master, so the caller can fence it before promoting a replica. Once
+// REPLTAKEOVER succeeded it returns true, with an error if the metadata update after
+// it failed; the caller must then retry rather than elect another master.
+func (dfi *DragonflyInstance) takeOverFromTerminatingMaster(ctx context.Context) (bool, *corev1.Pod, error) {
+	pods, err := dfi.getPods(ctx)
 	if err != nil {
-		return fmt.Errorf("error running REPLTAKEOVER command: %w", err)
+		return false, nil, fmt.Errorf("failed to list dragonfly pods: %w", err)
 	}
 
-	if resp != "OK" {
-		return fmt.Errorf("response of `REPLTAKEOVER` on replica is not OK: %s", resp)
-	}
-
-	if dfi.df.Spec.Snapshot != nil && dfi.df.Spec.Snapshot.EnableOnMasterOnly {
-		dfi.log.Info("setting snapshot cron schedule on new master", "pod", newMaster.Name)
-		cron := dfi.df.Spec.Snapshot.Cron
-		if _, err := redisClient.ConfigSet(ctx, "snapshot_cron", cron).Result(); err != nil {
-			return fmt.Errorf("failed to set snapshot_cron on master %s: %w", newMaster.Name, err)
+	var oldMaster *corev1.Pod
+	var replicas []corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		switch {
+		case isMaster(pod) && isTerminating(pod) && pod.Status.PodIP != "":
+			oldMaster = pod
+		case isReplica(pod) && !isTerminating(pod):
+			replicas = append(replicas, *pod)
 		}
 	}
-
-	masterIp := newMaster.Status.PodIP
-
-	patch := client.MergeFrom(newMaster.DeepCopy())
-	newMaster.Labels[resources.RoleLabelKey] = resources.Master
-	delete(newMaster.Labels, resources.MasterIpLabelKey)
-
-	if newMaster.Annotations == nil {
-		newMaster.Annotations = make(map[string]string)
+	if oldMaster == nil || len(replicas) == 0 {
+		return false, nil, nil
 	}
-	newMaster.Annotations[resources.MasterIpAnnotationKey] = masterIp
 
-	// update the label on the pod
-	if err := dfi.client.Patch(ctx, newMaster, patch); err != nil {
-		return fmt.Errorf("failed to update the role label on the pod: %w", err)
+	if !dfi.servesAsMaster(ctx, oldMaster) {
+		dfi.log.Info("terminating master does not serve as master, nothing to take over", "pod", oldMaster.Name)
+		return false, nil, nil
+	}
+
+	newMaster := selectMasterCandidate(replicas, func(pod *corev1.Pod) bool {
+		if ready, err := dfi.isPodReady(ctx, pod); err != nil || !ready {
+			return false
+		}
+		if stable, err := dfi.isReplicaStable(ctx, pod); err != nil || !stable {
+			return false
+		}
+		following, err := dfi.followsLive(ctx, pod, oldMaster.Status.PodIP)
+		return err == nil && following
+	}, func(pod *corev1.Pod) MasterCandidate {
+		return dfi.getMasterCandidate(ctx, pod)
+	})
+	if newMaster == nil {
+		dfi.log.Info("no stable replica follows the terminating master", "pod", oldMaster.Name)
+		return false, oldMaster, nil
+	}
+
+	if !dfi.stillEligible(ctx, newMaster) {
+		return false, nil, errCandidateGone
+	}
+	if err = dfi.markPromoting(ctx, newMaster, oldMaster.Name); err != nil {
+		return false, oldMaster, err
+	}
+	dfi.log.Info("master is terminating, handing over with REPLTAKEOVER", "master", oldMaster.Name, "replica", newMaster.Name)
+	if err = dfi.runReplTakeover(ctx, newMaster); err != nil {
+		return false, oldMaster, err
+	}
+
+	// newMaster holds the role from here on. A failure below only leaves metadata behind,
+	// which the next reconcile repairs by adopting newMaster (findPromotedReplica).
+	return true, nil, dfi.completeHandover(ctx, newMaster, oldMaster)
+}
+
+// errCandidateGone means the pod chosen for promotion started terminating or was
+// removed before the operator promoted it.
+var errCandidateGone = errors.New("the chosen master candidate is terminating or gone")
+
+// stillEligible re-reads pod right before its promotion and reports whether it still
+// exists and is not terminating. The pod lists the candidate was chosen from can be
+// seconds old by then.
+func (dfi *DragonflyInstance) stillEligible(ctx context.Context, pod *corev1.Pod) bool {
+	var current corev1.Pod
+	if err := dfi.client.Get(ctx, client.ObjectKeyFromObject(pod), &current); err != nil {
+		dfi.log.Info("failed to re-read the master candidate", "pod", pod.Name, "error", err)
+		return false
+	}
+	if current.UID != pod.UID || isTerminating(&current) {
+		dfi.log.Info("master candidate is terminating or was replaced", "pod", pod.Name)
+		return false
+	}
+	return true
+}
+
+// followsLive reports whether the replica on pod streams from masterIP right now,
+// by its own INFO replication rather than the operator's labels or annotations,
+// which can be stale. REPLTAKEOVER hands over from the replica's actual master.
+func (dfi *DragonflyInstance) followsLive(ctx context.Context, pod *corev1.Pod, masterIP string) (bool, error) {
+	info, err := dfi.getRedisClient(pod.Status.PodIP).Info(ctx, "replication").Result()
+	if err != nil {
+		return false, err
+	}
+	data := parseInfoToMap(info)
+	host := net.ParseIP(sanitizeIp(data["master_host"]))
+	return data["role"] != resources.Master &&
+		host != nil && host.Equal(net.ParseIP(sanitizeIp(masterIP))) &&
+		data["master_port"] == strconv.Itoa(resources.DragonflyAdminPort) &&
+		data["master_link_status"] == "up", nil
+}
+
+// fenceTerminatingMaster shuts down a terminating master that still serves as master,
+// right before the operator promotes a replica with SLAVE OF NO ONE. Without it, the
+// old master keeps acknowledging writes on its open client connections until kubelet
+// sends SIGTERM after the preStop delay, and the promoted replica never sees them.
+// SHUTDOWN closes every client connection before Dragonfly saves its snapshot and
+// exits, so no write is acknowledged after the reply. REPLICAOF is not an option
+// before the promotion, because Dragonfly refuses to replicate from a replica, and
+// CLIENT PAUSE WRITE only delays the writes until the pause ends. Writes the old
+// master acknowledged before the fence but had not streamed to the replica are still
+// lost; that is the cost of promoting without REPLTAKEOVER.
+//
+// It returns nil only once the old master no longer answers as master: the connection
+// is refused, the probe times out or it reports another role.
+func (dfi *DragonflyInstance) fenceTerminatingMaster(ctx context.Context, pod *corev1.Pod) error {
+	if !dfi.servesAsMaster(ctx, pod) {
+		dfi.log.Info("terminating master no longer serves as master, no fence needed", "pod", pod.Name)
+		return nil
+	}
+
+	dfi.log.Info("shutting down the terminating master before promoting a replica", "pod", pod.Name)
+	shutdownCtx, cancel := context.WithTimeout(ctx, terminatingMasterProbeTimeout)
+	// go-redis's Shutdown reports an OK reply as an error, so send the command raw.
+	resp, err := dfi.getRedisClient(pod.Status.PodIP).Do(shutdownCtx, "shutdown").Result()
+	cancel()
+	if err != nil && !isConnectionClosed(err) {
+		dfi.log.Info("SHUTDOWN on the terminating master failed", "pod", pod.Name, "error", err)
+	} else if err == nil && resp != "OK" {
+		dfi.log.Info("SHUTDOWN on the terminating master did not reply OK", "pod", pod.Name, "response", resp)
+	}
+
+	// The reply can arrive before Dragonfly closes its listeners, so confirm the stop.
+	deadline := time.Now().Add(fenceConfirmWindow)
+	for dfi.servesAsMaster(ctx, pod) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("terminating master %s still serves as master after SHUTDOWN", pod.Name)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fenceConfirmWindow / 10):
+		}
+	}
+	return nil
+}
+
+// servesAsMaster reports whether pod answers a role probe as master within
+// terminatingMasterProbeTimeout.
+func (dfi *DragonflyInstance) servesAsMaster(ctx context.Context, pod *corev1.Pod) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, terminatingMasterProbeTimeout)
+	defer cancel()
+	role, err := dfi.getRedisRole(probeCtx, pod)
+	return err == nil && role == resources.Master
+}
+
+// isConnectionClosed reports whether err means the server closed the connection,
+// which is how a SHUTDOWN can end before its reply arrives.
+func isConnectionClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
+}
+
+// replTakeover runs the replTakeOver on the given replica pod
+func (dfi *DragonflyInstance) replTakeover(ctx context.Context, newMaster *corev1.Pod, oldMaster *corev1.Pod) error {
+	if err := dfi.runReplTakeover(ctx, newMaster); err != nil {
+		return err
+	}
+
+	if err := dfi.labelAsMaster(ctx, newMaster); err != nil {
+		return err
 	}
 
 	// delete the old master, so that it gets recreated with the new version
 	dfi.log.Info("deleting master", "pod", oldMaster.Name)
 	if err := dfi.deletePod(ctx, oldMaster); err != nil {
 		return fmt.Errorf("failed to delete pod: %w", err)
+	}
+
+	return nil
+}
+
+// runReplTakeover runs REPLTAKEOVER on the given replica pod, which makes it master
+// once its master has handed over its whole journal.
+func (dfi *DragonflyInstance) runReplTakeover(ctx context.Context, newMaster *corev1.Pod) error {
+	dfi.log.Info("running REPLTAKEOVER on replica", "pod", newMaster.Name)
+
+	// REPLTAKEOVER takes its timeout in seconds.
+	timeoutSeconds := strconv.Itoa(int(replTakeoverTimeout.Seconds()))
+	resp, err := dfi.getRedisClient(newMaster.Status.PodIP).Do(ctx, "repltakeover", timeoutSeconds).Result()
+	if err != nil {
+		return fmt.Errorf("error running REPLTAKEOVER command: %w", err)
+	}
+
+	if resp != "OK" {
+		return fmt.Errorf("response of `REPLTAKEOVER` on replica is not OK: %s", resp)
 	}
 
 	return nil
