@@ -48,9 +48,15 @@ const (
 	// dragonflyReadTimeout is the read timeout of the operator's Dragonfly clients.
 	dragonflyReadTimeout = 10 * time.Second
 	// replTakeoverTimeout bounds how long REPLTAKEOVER keeps the old master
-	// locked down. It must stay below dragonflyReadTimeout so the operator receives
-	// the reply instead of giving up while the old master is still locked.
+	// locked down.
 	replTakeoverTimeout = 5 * time.Second
+	// replTakeoverServerAllowance is how much longer than replTakeoverTimeout a
+	// replica waits for its master before it answers REPLTAKEOVER.
+	// See Replica::TakeOver: https://github.com/dragonflydb/dragonfly/blob/v2.0.2/src/server/replica.cc#L219-L222
+	replTakeoverServerAllowance = 10 * time.Second
+	// replTakeoverReadTimeout is the read timeout of REPLTAKEOVER only. It must
+	// exceed the latest possible reply.
+	replTakeoverReadTimeout = replTakeoverTimeout + replTakeoverServerAllowance + 5*time.Second
 )
 
 // DragonflyInstance is an abstraction over the `Dragonfly` CRD and provides methods to handle replication.
@@ -1193,9 +1199,10 @@ func (dfi *DragonflyInstance) replTakeover(ctx context.Context, newMaster *corev
 
 	redisClient := dfi.getRedisClient(newMaster.Status.PodIP)
 
-	// REPLTAKEOVER takes its timeout in seconds.
+	// REPLTAKEOVER takes its timeout in seconds. WithTimeout shares the
+	// connection pool and leaves the timeouts of other commands unchanged.
 	timeoutSeconds := strconv.Itoa(int(replTakeoverTimeout.Seconds()))
-	resp, err := redisClient.Do(ctx, "repltakeover", timeoutSeconds).Result()
+	resp, err := redisClient.WithTimeout(replTakeoverReadTimeout).Do(ctx, "repltakeover", timeoutSeconds).Result()
 	if err != nil {
 		return fmt.Errorf("error running REPLTAKEOVER command: %w", err)
 	}
