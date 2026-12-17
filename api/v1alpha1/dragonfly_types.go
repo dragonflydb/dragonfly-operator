@@ -29,7 +29,7 @@ import (
 // DragonflySpec defines the desired state of Dragonfly.
 // An empty podManagementPolicy is treated as OrderedReady, so updates to an
 // existing instance are still accepted when the field was left unset.
-// +kubebuilder:validation:XValidation:rule="(has(self.podManagementPolicy) && self.podManagementPolicy != '' ? self.podManagementPolicy : 'OrderedReady') == (has(oldSelf.podManagementPolicy) && oldSelf.podManagementPolicy != '' ? oldSelf.podManagementPolicy : 'OrderedReady')",message="podManagementPolicy is immutable; delete and recreate the Dragonfly instance to change it"
+// +kubebuilder:validation:XValidation:rule="(has(self.podManagementPolicy) && size(self.podManagementPolicy) > 0 ? self.podManagementPolicy : 'OrderedReady') == (has(oldSelf.podManagementPolicy) && size(oldSelf.podManagementPolicy) > 0 ? oldSelf.podManagementPolicy : 'OrderedReady')",message="podManagementPolicy is immutable; delete and recreate the Dragonfly instance to change it"
 type DragonflySpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -163,6 +163,14 @@ type DragonflySpec struct {
 	// +kubebuilder:validation:Optional
 	PodSecurityContext *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 
+	// (Optional) Duration in seconds the Dragonfly pod needs to terminate gracefully.
+	// Raise it when the shutdown snapshot of a large dataset needs more than the
+	// Kubernetes default of 30 seconds. Defaults to the Kubernetes default when unset.
+	// +optional
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Minimum=0
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+
 	// (Optional) Dragonfly pod service account name
 	// +optional
 	// +kubebuilder:validation:Optional
@@ -242,6 +250,15 @@ type DragonflySpec struct {
 // PdbSpec defines the desired state of the PodDisruptionBudget
 // +kubebuilder:validation:XValidation:rule="!(has(self.minAvailable) && has(self.maxUnavailable))",message="minAvailable and maxUnavailable cannot be both set"
 type PdbSpec struct {
+	// (Optional) Whether the operator creates a PodDisruptionBudget for this
+	// instance. Defaults to true. Set false to manage disruption budgets
+	// outside the operator, for example one budget for the master pod and
+	// another for the replicas: the operator's budget selects every pod, and a
+	// pod selected by more than one budget cannot be evicted at all.
+	// +optional
+	// +kubebuilder:validation:Optional
+	Enabled *bool `json:"enabled,omitempty"`
+
 	// (Optional) Minimum number of Dragonfly pods that must be available during voluntary disruptions.
 	// Accepts an absolute number (e.g. "1") or a percentage of total pods (e.g. "25%").
 	// Cannot be used together with MaxUnavailable; only one of minAvailable or maxUnavailable should be set.
@@ -255,6 +272,12 @@ type PdbSpec struct {
 	// +optional
 	// +kubebuilder:validation:Optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+}
+
+// PdbEnabled reports whether the operator should manage a PodDisruptionBudget
+// for this instance: unset means enabled.
+func (in *PdbSpec) PdbEnabled() bool {
+	return in == nil || in.Enabled == nil || *in.Enabled
 }
 
 type MetadataSpec struct {
@@ -334,6 +357,171 @@ type Authentication struct {
 	// client certificate is signed by this CA. Server TLS must be enabled for this.
 	// +optional
 	ClientCaCertSecret *corev1.SecretKeySelector `json:"clientCaCertSecret,omitempty"`
+
+	// (Optional) Authenticate clients against an LDAP directory. The operator
+	// adds an auth sidecar container to every Dragonfly pod and makes Dragonfly
+	// delegate AUTH to it.
+	// Requires a Dragonfly image that supports the --auth_validate flags.
+	// +optional
+	LDAP *LDAPAuthentication `json:"ldap,omitempty"`
+}
+
+// LDAPAuthentication configures the auth sidecar, which validates credentials
+// by searching the directory for the user and binding as the entry it finds.
+// +kubebuilder:validation:XValidation:rule="has(self.tlsCertSecret) == has(self.tlsKeySecret)",message="tlsCertSecret and tlsKeySecret must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.groupMappings) || size(self.groupMappings) == 0 || (has(self.groupSearchBaseDN) && size(self.groupSearchBaseDN) > 0)",message="groupSearchBaseDN is required when groupMappings is set"
+type LDAPAuthentication struct {
+	// (Optional) Image of the auth sidecar container. Defaults to the image
+	// published with the operator release,
+	// ghcr.io/dragonflydb/operator-auth-sidecar:<operator version>.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// (Optional) Settings of the HTTP server Dragonfly sends AUTH requests to.
+	// +optional
+	HTTP *LDAPAuthenticationHTTP `json:"http,omitempty"`
+
+	// URLs of the LDAP servers, using the ldap:// or ldaps:// scheme.
+	// Exactly one server is supported.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1
+	// +kubebuilder:validation:items:Pattern=`^ldaps?://.+`
+	Servers []string `json:"servers"`
+
+	// (Optional) Timeout for connecting to the LDAP server. Defaults to 10s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be greater than zero"
+	TimeoutConnection *metav1.Duration `json:"timeoutConnection,omitempty"`
+
+	// (Optional) Time limit of an LDAP search, at least 1s. Defaults to 10s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1s')",message="must be at least one second"
+	TimeoutLDAPOperation *metav1.Duration `json:"timeoutLDAPOperation,omitempty"`
+
+	// (Optional) Upgrade ldap:// connections with StartTLS.
+	// +optional
+	UseStartTLS bool `json:"useStartTLS,omitempty"`
+
+	// (Optional) PEM encoded CA certificate used to verify the LDAP server,
+	// as a reference to a specific Secret key. It is trusted in addition to
+	// the system roots.
+	// +optional
+	TLSCACertSecret *corev1.SecretKeySelector `json:"tlsCACertSecret,omitempty"`
+
+	// (Optional) PEM encoded client certificate presented to the LDAP server,
+	// as a reference to a specific Secret key. Requires tlsKeySecret.
+	// +optional
+	TLSCertSecret *corev1.SecretKeySelector `json:"tlsCertSecret,omitempty"`
+
+	// (Optional) PEM encoded private key of the client certificate, as a
+	// reference to a specific Secret key. Requires tlsCertSecret.
+	// +optional
+	TLSKeySecret *corev1.SecretKeySelector `json:"tlsKeySecret,omitempty"`
+
+	// DN the sidecar binds as to search for users and groups.
+	// +kubebuilder:validation:MinLength=1
+	SearchBindDN string `json:"searchBindDN"`
+
+	// Password of searchBindDN, as a reference to a specific Secret key.
+	SearchBindPasswordFromSecret corev1.SecretKeySelector `json:"searchBindPasswordFromSecret"`
+
+	// Base DN of the user search.
+	// +kubebuilder:validation:MinLength=1
+	UserSearchBaseDN string `json:"userSearchBaseDN"`
+
+	// (Optional) LDAP filter that user entries must match.
+	// Defaults to (objectClass=*).
+	// +optional
+	UserSearchFilter string `json:"userSearchFilter,omitempty"`
+
+	// (Optional) Attribute compared with the username. Defaults to uid.
+	// +optional
+	UserSearchAttribute string `json:"userSearchAttribute,omitempty"`
+
+	// (Optional) Attribute holding the DN of a user entry. Defaults to entryDN.
+	// +optional
+	UserSearchDNAttribute string `json:"userSearchDNAttribute,omitempty"`
+
+	// (Optional) Scope of the user search. Defaults to sub.
+	// +optional
+	// +kubebuilder:validation:Enum=base;one;sub
+	UserSearchScope string `json:"userSearchScope,omitempty"`
+
+	// (Optional) Maps LDAP groups to Dragonfly ACL users. When set, a user is
+	// authenticated as the aclUser of the first mapping whose group it is a
+	// member of, and rejected when no mapping matches. When unset, the LDAP
+	// username is used as the ACL user.
+	// +optional
+	GroupMappings []LDAPGroupMapping `json:"groupMappings,omitempty"`
+
+	// (Optional) Base DN of the group search. Required with groupMappings.
+	// +optional
+	GroupSearchBaseDN string `json:"groupSearchBaseDN,omitempty"`
+
+	// (Optional) LDAP filter that group entries must match.
+	// Defaults to (objectClass=*).
+	// +optional
+	GroupSearchFilter string `json:"groupSearchFilter,omitempty"`
+
+	// (Optional) Group attribute compared with the DN of the user.
+	// Defaults to member.
+	// +optional
+	GroupSearchAttribute string `json:"groupSearchAttribute,omitempty"`
+
+	// (Optional) Attribute holding the DN of a group entry. Defaults to entryDN.
+	// +optional
+	GroupSearchDNAttribute string `json:"groupSearchDNAttribute,omitempty"`
+
+	// (Optional) Scope of the group search. Defaults to sub.
+	// +optional
+	// +kubebuilder:validation:Enum=base;one;sub
+	GroupSearchScope string `json:"groupSearchScope,omitempty"`
+
+	// (Optional) Auth sidecar container resource limits.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+}
+
+// LDAPAuthenticationHTTP configures the HTTP server of the auth sidecar. The
+// port is managed by the operator.
+type LDAPAuthenticationHTTP struct {
+	// (Optional) Time allowed to read the request headers. Defaults to 5s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be greater than zero"
+	ReadHeaderTimeout *metav1.Duration `json:"readHeaderTimeout,omitempty"`
+
+	// (Optional) Time allowed to read the whole request. Defaults to 10s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be greater than zero"
+	ReadTimeout *metav1.Duration `json:"readTimeout,omitempty"`
+
+	// (Optional) Time allowed to write the response. Defaults to 10s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be greater than zero"
+	WriteTimeout *metav1.Duration `json:"writeTimeout,omitempty"`
+
+	// (Optional) Time an idle keep-alive connection is kept open.
+	// Defaults to 10s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be greater than zero"
+	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
+
+	// (Optional) Time allowed for in-flight requests to finish on shutdown.
+	// Defaults to 10s.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be greater than zero"
+	ShutdownTimeout *metav1.Duration `json:"shutdownTimeout,omitempty"`
+}
+
+// LDAPGroupMapping maps the members of an LDAP group to a Dragonfly ACL user.
+type LDAPGroupMapping struct {
+	// DN of the LDAP group.
+	// +kubebuilder:validation:MinLength=1
+	GroupDN string `json:"groupDN"`
+
+	// Dragonfly ACL user the members of the group are authenticated as.
+	// +kubebuilder:validation:MinLength=1
+	ACLUser string `json:"aclUser"`
 }
 
 // DragonflyStatus defines the observed state of Dragonfly

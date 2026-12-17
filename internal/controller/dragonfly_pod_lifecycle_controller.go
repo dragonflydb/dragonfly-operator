@@ -140,10 +140,10 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
-	role, err := dfi.getRedisRole(ctx, master)
-	if err != nil {
-		log.Info("failed to verify master status in redis (ignoring)", "error", err)
-	} else if role != resources.Master {
+	masterRole, masterRoleErr := dfi.getRedisRole(ctx, master)
+	if masterRoleErr != nil {
+		log.Info("failed to verify master status in redis", "error", masterRoleErr)
+	} else if masterRole != resources.Master {
 		log.Info("Pod labeled as master is running as replica. Promoting it.", "pod", master.Name)
 		if err := dfi.replicaOfNoOne(ctx, master); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to promote master: %w", err)
@@ -157,7 +157,12 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if roleExists(&pod) {
-		if dfi.getStatus().Phase == PhaseReady || dfi.getStatus().Phase == PhaseReadyOld {
+		status := dfi.getStatus()
+		recovering := status.Phase == PhaseConfiguring
+		if recovering && masterRoleErr != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to verify master role while recovering replication: %w", masterRoleErr)
+		}
+		if recovering || status.Phase == PhaseReady || status.Phase == PhaseReadyOld {
 			// is something wrong? check if all replicas have a matching role and revamp accordingly
 			log.Info("non-deletion event for a pod with an existing role. checking if something is wrong", "pod", pod.Name, "role", pod.Labels[resources.RoleLabelKey])
 
@@ -170,7 +175,17 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{}, fmt.Errorf("failed to check and configure replicas: %w", err)
 			}
 
-			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Checked and configured replication")
+			message := "Checked and configured replication"
+			if recovering {
+				// Master promotion may have succeeded before the Ready patch failed.
+				status.Phase = PhaseReady
+				if err = dfi.patchStatus(ctx, status); err != nil {
+					return ctrl.Result{}, fmt.Errorf("failed to update the dragonfly status: %w", err)
+				}
+				message = "Recovered from interrupted replication configuration"
+				log.Info(message, "master", master.Name)
+			}
+			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", message)
 		}
 	} else {
 		log.Info("pod does not have a role label", "pod", pod.Name)

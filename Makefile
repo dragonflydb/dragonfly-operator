@@ -1,6 +1,8 @@
 
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+# Image URL of the auth sidecar
+AUTH_SIDECAR_IMG ?= auth-sidecar:dev
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
 ENVTEST_K8S_VERSION = 1.30.0
 
@@ -58,25 +60,25 @@ vet: ## Run go vet against code.
 
 .PHONY: test
 test: manifests generate fmt vet envtest ## Run tests.
-	GOBIN=$(LOCALBIN) go install github.com/onsi/ginkgo/v2/ginkgo@v2.33.0
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" $(GINKGO) -timeout=12m -vv -r -p -coverprofile cover.out
+	GOBIN=$(LOCALBIN) go install github.com/onsi/ginkgo/v2/ginkgo
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" $(GINKGO) -timeout=12m -vv -r -p --skip-package=cmd/auth-sidecar -coverprofile cover.out
 
 ##@ Build
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/dragonfly-operator -ldflags "-X main.version=$(VERSION)" cmd/main.go
+	go build -o bin/dragonfly-operator -ldflags "-X main.version=$(VERSION) -X github.com/dragonflydb/dragonfly-operator/internal/resources.AuthSidecarVersion=$(VERSION)" ./cmd/operator
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd/operator
 
 # If you wish built the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64 ). However, you must enable docker buildKit for it.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
-	docker build -t ${IMG} .
+	docker build --build-arg AUTHSIDECARVERSION=$(VERSION) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -85,6 +87,14 @@ docker-push: ## Push docker image with the manager.
 .PHONY: docker-kind-load
 docker-kind-load: ## Load docker image with the manager into kind cluster.
 	kind load docker-image ${IMG}
+
+.PHONY: docker-build-auth-sidecar
+docker-build-auth-sidecar: ## Build docker image with the auth sidecar.
+	docker build -t ${AUTH_SIDECAR_IMG} -f cmd/auth-sidecar/Dockerfile .
+
+.PHONY: docker-kind-load-auth-sidecar
+docker-kind-load-auth-sidecar: ## Load docker image with the auth sidecar into kind cluster.
+	kind load docker-image ${AUTH_SIDECAR_IMG}
 
 # PLATFORMS defines the target platforms for  the manager image be build to provide support to multiple
 # architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:

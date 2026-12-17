@@ -17,5 +17,11 @@ limitations under the License.
 package resources
 
 const (
-	Version = "v2.0.2"
+	Version = "v2.2.0"
 )
+
+// AuthSidecarVersion is the default auth sidecar image tag. Release builds set it
+// to the operator release tag with
+// -ldflags "-X github.com/dragonflydb/dragonfly-operator/internal/resources.AuthSidecarVersion=<tag>".
+// Unversioned builds fall back to latest; set spec.authentication.ldap.image there.
+var AuthSidecarVersion = "latest"
