@@ -27,6 +27,7 @@ import (
 	"time"
 
 	dfv1alpha1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
+	"github.com/dragonflydb/dragonfly-operator/internal/resources"
 	"github.com/go-logr/logr"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -448,6 +449,107 @@ func TestReplTakeover_TimeoutShorterThanReadTimeout(t *testing.T) {
 	assert.Positive(t, timeoutSeconds)
 	assert.Less(t, time.Duration(timeoutSeconds)*time.Second, readTimeout,
 		"REPLTAKEOVER timeout (seconds) must be shorter than the client read timeout")
+}
+
+// TestReplTakeover_LateReplyIsNotLost reproduces a takeover that succeeds on the
+// server after the operator stopped waiting for the reply. The replica answers
+// OK inside the window Dragonfly allows, but later than the operator's read
+// timeout. The operator must still label the replica as the master and delete
+// the old master; otherwise the pod labels no longer match the real roles.
+func TestReplTakeover_LateReplyIsNotLost(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a reply that takes more than 10s")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	// lateTakeoverReplyDelay is how long after the REPLTAKEOVER timeout the fake
+	// replica answers. A Dragonfly replica waits up to 10s past that timeout for its
+	// master (Replica::TakeOver in src/server/replica.cc), so 7s is a reply the
+	// server is allowed to send.
+	lateTakeoverReplyDelay := 7 * time.Second
+
+	answered := make(chan time.Duration, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		for {
+			args, err := readRESPArray(r)
+			if err != nil {
+				return
+			}
+			reply := "+OK\r\n"
+			switch strings.ToUpper(args[0]) {
+			case "HELLO":
+				reply = "-ERR unknown command\r\n"
+			case "REPLTAKEOVER":
+				timeoutSeconds, err := strconv.Atoi(args[1])
+				if err != nil {
+					return
+				}
+				delay := time.Duration(timeoutSeconds)*time.Second + lateTakeoverReplyDelay
+				time.Sleep(delay)
+				answered <- delay
+			}
+			if _, err := conn.Write([]byte(reply)); err != nil {
+				return
+			}
+		}
+	}()
+
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, dfv1alpha1.AddToScheme(scheme))
+	df := &dfv1alpha1.Dragonfly{Name: "df", Namespace: "default"}
+	oldMaster := &corev1.Pod{
+		Name: "df-0", Namespace: "default", Labels: map[string]string{resources.RoleLabelKey: resources.Master},
+		Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	newMaster := &corev1.Pod{
+		Name: "df-1", Namespace: "default", Labels: map[string]string{resources.RoleLabelKey: resources.Replica},
+		Status: corev1.PodStatus{PodIP: "10.0.0.2"},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(df, oldMaster, newMaster).Build()
+	dfi := &DragonflyInstance{
+		df:            df,
+		client:        c,
+		log:           logr.Discard(),
+		scheme:        scheme,
+		eventRecorder: record.NewFakeRecorder(10),
+	}
+	defer dfi.Close()
+
+	// The operator's own client options, pointed at the fake replica.
+	opts := *dfi.getRedisClient("192.0.2.1").Options()
+	opts.Addr = ln.Addr().String()
+	opts.MaxRetries = -1
+	dfi.redisClients[newMaster.Status.PodIP] = redis.NewClient(&opts)
+
+	start := time.Now()
+	takeoverErr := dfi.replTakeover(ctx, newMaster, oldMaster)
+	waited := time.Since(start).Round(100 * time.Millisecond)
+
+	// The takeover goes through on the server whether or not the operator waited.
+	select {
+	case delay := <-answered:
+		t.Logf("replica answered OK after %s; the operator waited %s and got: %v", delay, waited, takeoverErr)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fake replica never answered REPLTAKEOVER")
+	}
+
+	assert.NoError(t, takeoverErr, "the operator gave up on a takeover that succeeded")
+
+	var pod corev1.Pod
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(newMaster), &pod))
+	assert.Equal(t, resources.Master, pod.Labels[resources.RoleLabelKey], "the promoted replica must be labelled master")
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(oldMaster), &pod)), "the old master must be deleted")
 }
 
 // TestDeletePod_UIDPrecondition guards against a stale pod object deleting a
