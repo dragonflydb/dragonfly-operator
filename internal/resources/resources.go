@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 
 	resourcesv1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
@@ -272,7 +273,7 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 
 	if df.Spec.EnableReplicationReadinessGate {
 		statefulset.Spec.Template.Spec.ReadinessGates = []corev1.PodReadinessGate{
-			{ConditionType: corev1.PodConditionType(ReplicationReadyConditionType)},
+			{ConditionType: ReplicationReadyConditionType},
 		}
 	}
 
@@ -711,7 +712,8 @@ func GenerateDragonflyResources(df *resourcesv1.Dragonfly, defaultDragonflyImage
 }
 
 func generateAuthSidecarContainer(ldap *resourcesv1.LDAPAuthentication) (corev1.Container, error) {
-	// Unset optional settings are left out so the sidecar applies its defaults.
+	// Unset settings are left out so the sidecar takes them from
+	// configFromSecret or applies its defaults.
 	env := []corev1.EnvVar{
 		{Name: "HTTP_PORT", Value: fmt.Sprintf("%d", AuthSidecarPort)},
 	}
@@ -733,7 +735,9 @@ func generateAuthSidecarContainer(ldap *resourcesv1.LDAPAuthentication) (corev1.
 		}
 	}
 
-	env = append(env, corev1.EnvVar{Name: "LDAP_SERVERS", Value: strings.Join(ldap.Servers, ",")})
+	if len(ldap.Servers) > 0 {
+		env = append(env, corev1.EnvVar{Name: "LDAP_SERVERS", Value: strings.Join(ldap.Servers, ",")})
+	}
 	if ldap.TimeoutConnection != nil {
 		env = append(env, corev1.EnvVar{Name: "LDAP_TIMEOUT_CONNECTION", Value: ldap.TimeoutConnection.Duration.String()})
 	}
@@ -741,8 +745,8 @@ func generateAuthSidecarContainer(ldap *resourcesv1.LDAPAuthentication) (corev1.
 		env = append(env, corev1.EnvVar{Name: "LDAP_TIMEOUT_LDAP_OPERATION", Value: ldap.TimeoutLDAPOperation.Duration.String()})
 	}
 
-	if ldap.UseStartTLS {
-		env = append(env, corev1.EnvVar{Name: "LDAP_USE_STARTTLS", Value: "true"})
+	if ldap.UseStartTLS != nil {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USE_STARTTLS", Value: strconv.FormatBool(*ldap.UseStartTLS)})
 	}
 	if ldap.TLSCACertSecret != nil {
 		env = append(env, corev1.EnvVar{
@@ -763,16 +767,18 @@ func generateAuthSidecarContainer(ldap *resourcesv1.LDAPAuthentication) (corev1.
 		})
 	}
 
-	env = append(env,
-		corev1.EnvVar{Name: "LDAP_SEARCH_BIND_DN", Value: ldap.SearchBindDN},
-		corev1.EnvVar{
-			Name: "LDAP_SEARCH_BIND_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &ldap.SearchBindPasswordFromSecret,
-			},
-		},
-		corev1.EnvVar{Name: "LDAP_USER_SEARCH_BASE_DN", Value: ldap.UserSearchBaseDN},
-	)
+	if ldap.SearchBindDN != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_SEARCH_BIND_DN", Value: ldap.SearchBindDN})
+	}
+	if ldap.SearchBindPasswordFromSecret != nil {
+		env = append(env, corev1.EnvVar{
+			Name:      "LDAP_SEARCH_BIND_PASSWORD",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ldap.SearchBindPasswordFromSecret},
+		})
+	}
+	if ldap.UserSearchBaseDN != "" {
+		env = append(env, corev1.EnvVar{Name: "LDAP_USER_SEARCH_BASE_DN", Value: ldap.UserSearchBaseDN})
+	}
 	if ldap.UserSearchFilter != "" {
 		env = append(env, corev1.EnvVar{Name: "LDAP_USER_SEARCH_FILTER", Value: ldap.UserSearchFilter})
 	}
@@ -850,6 +856,12 @@ func generateAuthSidecarContainer(ldap *resourcesv1.LDAPAuthentication) (corev1.
 				Drop: []corev1.Capability{"ALL"},
 			},
 		},
+	}
+	if ldap.ConfigFromSecret != nil {
+		// Env entries take precedence over EnvFrom, so the spec overrides the Secret.
+		container.EnvFrom = []corev1.EnvFromSource{{
+			SecretRef: &corev1.SecretEnvSource{LocalObjectReference: *ldap.ConfigFromSecret},
+		}}
 	}
 	if ldap.Resources != nil {
 		container.Resources = *ldap.Resources

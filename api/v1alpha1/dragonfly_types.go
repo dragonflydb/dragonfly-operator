@@ -369,8 +369,16 @@ type Authentication struct {
 // LDAPAuthentication configures the auth sidecar, which validates credentials
 // by searching the directory for the user and binding as the entry it finds.
 // +kubebuilder:validation:XValidation:rule="has(self.tlsCertSecret) == has(self.tlsKeySecret)",message="tlsCertSecret and tlsKeySecret must be set together"
-// +kubebuilder:validation:XValidation:rule="!has(self.groupMappings) || size(self.groupMappings) == 0 || (has(self.groupSearchBaseDN) && size(self.groupSearchBaseDN) > 0)",message="groupSearchBaseDN is required when groupMappings is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.groupMappings) || size(self.groupMappings) == 0 || has(self.configFromSecret) || (has(self.groupSearchBaseDN) && size(self.groupSearchBaseDN) > 0)",message="groupSearchBaseDN is required when groupMappings is set without configFromSecret"
+// +kubebuilder:validation:XValidation:rule="has(self.configFromSecret) || (has(self.servers) && has(self.searchBindDN) && has(self.searchBindPasswordFromSecret) && has(self.userSearchBaseDN))",message="servers, searchBindDN, searchBindPasswordFromSecret and userSearchBaseDN are required without configFromSecret"
 type LDAPAuthentication struct {
+	// (Optional) Secret in the namespace of the Dragonfly instance holding
+	// LDAP settings shared by several instances. Fields set in
+	// this spec take precedence over the Secret.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="size(self.name) > 0",message="name is required"
+	ConfigFromSecret *corev1.LocalObjectReference `json:"configFromSecret,omitempty"`
+
 	// (Optional) Image of the auth sidecar container. Defaults to the image
 	// published with the operator release,
 	// ghcr.io/dragonflydb/operator-auth-sidecar:<operator version>.
@@ -382,11 +390,12 @@ type LDAPAuthentication struct {
 	HTTP *LDAPAuthenticationHTTP `json:"http,omitempty"`
 
 	// URLs of the LDAP servers, using the ldap:// or ldaps:// scheme.
-	// Exactly one server is supported.
+	// Exactly one server is supported. Required without configFromSecret.
+	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=1
 	// +kubebuilder:validation:items:Pattern=`^ldaps?://.+`
-	Servers []string `json:"servers"`
+	Servers []string `json:"servers,omitempty"`
 
 	// (Optional) Timeout for connecting to the LDAP server. Defaults to 10s.
 	// +optional
@@ -398,9 +407,9 @@ type LDAPAuthentication struct {
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1s')",message="must be at least one second"
 	TimeoutLDAPOperation *metav1.Duration `json:"timeoutLDAPOperation,omitempty"`
 
-	// (Optional) Upgrade ldap:// connections with StartTLS.
+	// (Optional) Upgrade ldap:// connections with StartTLS. Defaults to false.
 	// +optional
-	UseStartTLS bool `json:"useStartTLS,omitempty"`
+	UseStartTLS *bool `json:"useStartTLS,omitempty"`
 
 	// (Optional) PEM encoded CA certificate used to verify the LDAP server,
 	// as a reference to a specific Secret key. It is trusted in addition to
@@ -419,15 +428,20 @@ type LDAPAuthentication struct {
 	TLSKeySecret *corev1.SecretKeySelector `json:"tlsKeySecret,omitempty"`
 
 	// DN the sidecar binds as to search for users and groups.
+	// Required without configFromSecret.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	SearchBindDN string `json:"searchBindDN"`
+	SearchBindDN string `json:"searchBindDN,omitempty"`
 
 	// Password of searchBindDN, as a reference to a specific Secret key.
-	SearchBindPasswordFromSecret corev1.SecretKeySelector `json:"searchBindPasswordFromSecret"`
+	// Required without configFromSecret.
+	// +optional
+	SearchBindPasswordFromSecret *corev1.SecretKeySelector `json:"searchBindPasswordFromSecret,omitempty"`
 
-	// Base DN of the user search.
+	// Base DN of the user search. Required without configFromSecret.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	UserSearchBaseDN string `json:"userSearchBaseDN"`
+	UserSearchBaseDN string `json:"userSearchBaseDN,omitempty"`
 
 	// (Optional) LDAP filter that user entries must match.
 	// Defaults to (objectClass=*).
@@ -454,7 +468,8 @@ type LDAPAuthentication struct {
 	// +optional
 	GroupMappings []LDAPGroupMapping `json:"groupMappings,omitempty"`
 
-	// (Optional) Base DN of the group search. Required with groupMappings.
+	// (Optional) Base DN of the group search. Required with groupMappings,
+	// unless configFromSecret provides it.
 	// +optional
 	GroupSearchBaseDN string `json:"groupSearchBaseDN,omitempty"`
 

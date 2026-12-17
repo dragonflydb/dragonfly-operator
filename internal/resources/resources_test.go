@@ -2,8 +2,6 @@ package resources
 
 import (
 	"fmt"
-	policyv1 "k8s.io/api/policy/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"testing"
 	"time"
 
@@ -12,9 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -574,7 +574,7 @@ func newLDAPTestDragonfly() *resourcesv1.Dragonfly {
 			Image:        "auth-sidecar:test",
 			Servers:      []string{"ldaps://ldap.example.org:636"},
 			SearchBindDN: "cn=admin,dc=example,dc=org",
-			SearchBindPasswordFromSecret: corev1.SecretKeySelector{
+			SearchBindPasswordFromSecret: &corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{Name: "ldap-bind"},
 				Key:                  "password",
 			},
@@ -620,6 +620,68 @@ func TestGenerateDragonflyResources_LDAPAddsAuthSidecar(t *testing.T) {
 	}, sidecar.Env)
 }
 
+func TestGenerateDragonflyResources_LDAPConfigFromSecret(t *testing.T) {
+	df := newTestDragonfly(1)
+	df.Spec.Authentication = &resourcesv1.Authentication{
+		LDAP: &resourcesv1.LDAPAuthentication{
+			ConfigFromSecret:  &corev1.LocalObjectReference{Name: "ldap-config"},
+			GroupSearchBaseDN: "ou=groups,dc=example,dc=org",
+			GroupMappings: []resourcesv1.LDAPGroupMapping{
+				{GroupDN: "cn=admins,ou=groups,dc=example,dc=org", ACLUser: "admin"},
+			},
+		},
+	}
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sts := findStatefulSet(objs)
+	require.NotNil(t, sts)
+	sidecar := findContainer(sts, AuthSidecarContainerName)
+	require.NotNil(t, sidecar)
+
+	assert.Equal(t, []corev1.EnvFromSource{{
+		SecretRef: &corev1.SecretEnvSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "ldap-config"},
+		},
+	}}, sidecar.EnvFrom)
+	// Settings left to the Secret must not be set, or they would override it.
+	assert.Equal(t, []corev1.EnvVar{
+		{Name: "HTTP_PORT", Value: "8080"},
+		{Name: "LDAP_GROUP_MAPPINGS", Value: `[{"group_dn":"cn=admins,ou=groups,dc=example,dc=org","acl_user":"admin"}]`},
+		{Name: "LDAP_GROUP_SEARCH_BASE_DN", Value: "ou=groups,dc=example,dc=org"},
+	}, sidecar.Env)
+}
+
+func TestGenerateDragonflyResources_LDAPUseStartTLSFalseOverridesSecret(t *testing.T) {
+	df := newTestDragonfly(1)
+	df.Spec.Authentication = &resourcesv1.Authentication{
+		LDAP: &resourcesv1.LDAPAuthentication{
+			ConfigFromSecret: &corev1.LocalObjectReference{Name: "ldap-config"},
+			UseStartTLS:      new(false),
+		},
+	}
+
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sidecar := findContainer(findStatefulSet(objs), AuthSidecarContainerName)
+	require.NotNil(t, sidecar)
+	assert.Equal(t, []corev1.EnvVar{
+		{Name: "HTTP_PORT", Value: "8080"},
+		{Name: "LDAP_USE_STARTTLS", Value: "false"},
+	}, sidecar.Env)
+}
+
+func TestGenerateDragonflyResources_LDAPWithoutConfigFromSecret(t *testing.T) {
+	objs, err := GenerateDragonflyResources(newLDAPTestDragonfly(), "")
+	require.NoError(t, err)
+
+	sidecar := findContainer(findStatefulSet(objs), AuthSidecarContainerName)
+	require.NotNil(t, sidecar)
+	assert.Empty(t, sidecar.EnvFrom)
+}
+
 func TestGenerateDragonflyResources_LDAPDefaultImage(t *testing.T) {
 	df := newLDAPTestDragonfly()
 	df.Spec.Authentication.LDAP.Image = ""
@@ -654,7 +716,7 @@ func TestGenerateDragonflyResources_LDAPOptionalSettings(t *testing.T) {
 	}
 	ldap.TimeoutConnection = &metav1.Duration{Duration: 6 * time.Second}
 	ldap.TimeoutLDAPOperation = &metav1.Duration{Duration: 7 * time.Second}
-	ldap.UseStartTLS = true
+	ldap.UseStartTLS = new(true)
 	ldap.TLSCACertSecret = secret("ldap-ca", "ca.crt")
 	ldap.TLSCertSecret = secret("ldap-client", "tls.crt")
 	ldap.TLSKeySecret = secret("ldap-client", "tls.key")
