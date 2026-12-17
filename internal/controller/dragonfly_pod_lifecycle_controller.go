@@ -62,10 +62,18 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	dfi, err := r.getDragonflyInstance(ctx, types.NamespacedName{
-		Name:      dfName,
-		Namespace: pod.Namespace,
-	}, log)
+	dfKey := types.NamespacedName{Name: dfName, Namespace: pod.Namespace}
+	// Every reconcile of the instance's pods runs under its topology lock, not only the
+	// failover: the rolling update holds the lock across its REPLTAKEOVER and relabelling,
+	// and this reconcile would otherwise act on the half-done handover, for example
+	// promote the labeled old master that already answers as replica.
+	defer lockTopologyKey(dfKey)()
+	// The pod and the instance may have changed while this reconcile waited for the lock.
+	if err = r.Client.Get(ctx, req.NamespacedName, &pod); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(fmt.Errorf("failed to get pod: %w", err))
+	}
+
+	dfi, err := r.getDragonflyInstance(ctx, dfKey, log)
 	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(fmt.Errorf("failed to get dragonfly instance: %w", err))
 	}
@@ -78,66 +86,11 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	master, err := dfi.getMaster(ctx)
 	if err != nil {
-		if isMasterError(err) {
-			log.Info("failed to get master pod", "error", err)
-
-			if errors.Is(err, ErrIncorrectMasters) || errors.Is(err, ErrNoHealthyMaster) {
-				if err = dfi.deleteMasterRoleLabel(ctx); err != nil {
-					return ctrl.Result{}, fmt.Errorf("failed to delete master role label: %w", err)
-				}
-			}
-
-			allPods, err := dfi.getPods(ctx)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to list dragonfly pods: %w", err)
-			}
-
-			masterCandidate := selectMasterCandidate(allPods.Items, func(p *corev1.Pod) bool {
-				ready, err := dfi.isPodReady(ctx, p)
-				if err != nil {
-					log.Error(err, "failed to check readiness for candidate", "pod", p.Name)
-					return false
-				}
-				return ready
-			}, func(p *corev1.Pod) MasterCandidate {
-				return dfi.getMasterCandidate(ctx, p)
-			})
-			if masterCandidate == nil {
-				log.Info("no healthy pod available to set up a master")
-				if dfiStatus := dfi.getStatus(); dfiStatus.Phase == PhaseReady || dfiStatus.Phase == PhaseReadyOld {
-					dfiStatus.Phase = PhaseNotReady
-					if err = dfi.patchStatus(ctx, dfiStatus); err != nil {
-						return ctrl.Result{}, fmt.Errorf("failed to update the dragonfly status: %w", err)
-					}
-				}
-				// Always requeue when no master candidate is available to avoid
-				// stalling master election on transient readiness errors.
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-			}
-			master = masterCandidate
-
-			if err = dfi.configureReplication(ctx, master); err != nil {
-				// Check for transient replication errors.
-				if isReplicationCancelledError(err) {
-					log.Info("replication cancelled during initial setup (transient), will retry", "error", err)
-					return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
-				}
-				return ctrl.Result{}, fmt.Errorf("failed to configure replication: %w", err)
-			}
-			// Replication was just configured. Return and let the next reconciliation
-			// work with fresh pod data (the pod now has updated labels).
-			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Initial replication configured")
-
-			// Ensure we still poll the current pod if it triggered this event and isn't ready
-			if !podReady {
-				log.Info("pod not ready yet, will retry after initial replication config", "pod", pod.Name)
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-			}
-
-			return ctrl.Result{}, nil
-		} else {
+		if !isMasterError(err) {
 			return ctrl.Result{}, fmt.Errorf("failed to get master pod: %w", err)
 		}
+		log.Info("failed to get master pod", "error", err)
+		return r.replaceMaster(ctx, dfi, err, &pod, podReady)
 	}
 
 	masterRole, masterRoleErr := dfi.getRedisRole(ctx, master)
@@ -222,6 +175,158 @@ func (r *DfPodLifeCycleReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// replaceMaster hands the master role to another pod when the labeled master is
+// missing, unhealthy or not unique. pod and podReady describe the pod whose event
+// triggered the reconcile. The caller holds the instance's topology lock.
+func (r *DfPodLifeCycleReconciler) replaceMaster(ctx context.Context, dfi *DragonflyInstance, masterErr error, pod *corev1.Pod, podReady bool) (ctrl.Result, error) {
+	log := log.FromContext(ctx)
+
+	// A master that is terminating but still serving, as during a node drain, hands over
+	// without losing acknowledged writes. Promotion below is the fallback for a lost master,
+	// and for a live one that could not hand over (liveMaster), which it fences first.
+	var liveMaster *corev1.Pod
+	if errors.Is(masterErr, ErrNoHealthyMaster) {
+		var tookOver bool
+		var takeoverErr error
+		tookOver, liveMaster, takeoverErr = dfi.takeOverFromTerminatingMaster(ctx)
+		switch {
+		case tookOver && takeoverErr != nil:
+			// The replica is master now and the old master is shut down; only metadata is
+			// missing. An election could promote a stale replica, so retry instead: the next
+			// reconcile adopts the new master.
+			return ctrl.Result{}, fmt.Errorf("took over from the terminating master, but failed to finish the handover: %w", takeoverErr)
+		case tookOver:
+			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Took over from the terminating master")
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		case errors.Is(takeoverErr, errCandidateGone):
+			// Choose again soon, while the old master still serves and can hand over.
+			return ctrl.Result{RequeueAfter: candidateRetryInterval}, nil
+		case takeoverErr != nil:
+			log.Info("takeover from the terminating master failed, promoting a replica instead", "error", takeoverErr)
+		}
+	}
+
+	// A pod promoted by an earlier reconcile, whose metadata update failed or was cut
+	// short by an operator restart, already serves as master and is adopted, not replaced.
+	if errors.Is(masterErr, ErrNoHealthyMaster) || errors.Is(masterErr, ErrNoMaster) {
+		promoted, err := dfi.findPromotedReplica(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if promoted != nil {
+			if liveMaster != nil && !r.fenced(ctx, dfi, liveMaster) {
+				return ctrl.Result{RequeueAfter: fenceRetryInterval}, nil
+			}
+			log.Info("adopting the pod that was already promoted to master", "pod", promoted.Name)
+			if err = dfi.completeHandover(ctx, promoted, nil); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to adopt the promoted master: %w", err)
+			}
+			r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Adopted the promoted master")
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+	}
+
+	switch {
+	case errors.Is(masterErr, ErrIncorrectMasters):
+		if err := dfi.deleteMasterRoleLabels(ctx, nil); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to delete master role label: %w", err)
+		}
+	case errors.Is(masterErr, ErrNoHealthyMaster):
+		// A terminating master keeps its label until a replica is promoted: the label
+		// names the pod to fence, also when the promotion is retried.
+		if err := dfi.deleteMasterRoleLabels(ctx, isTerminating); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to delete master role label: %w", err)
+		}
+	}
+
+	allPods, err := dfi.getPods(ctx)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to list dragonfly pods: %w", err)
+	}
+
+	master := selectMasterCandidate(allPods.Items, func(p *corev1.Pod) bool {
+		ready, err := dfi.isPodReady(ctx, p)
+		if err != nil {
+			log.Error(err, "failed to check readiness for candidate", "pod", p.Name)
+			return false
+		}
+		return ready
+	}, func(p *corev1.Pod) MasterCandidate {
+		return dfi.getMasterCandidate(ctx, p)
+	})
+	if master == nil {
+		log.Info("no healthy pod available to set up a master")
+		if dfiStatus := dfi.getStatus(); dfiStatus.Phase == PhaseReady || dfiStatus.Phase == PhaseReadyOld {
+			dfiStatus.Phase = PhaseNotReady
+			if err = dfi.patchStatus(ctx, dfiStatus); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to update the dragonfly status: %w", err)
+			}
+		}
+		// Always requeue when no master candidate is available to avoid
+		// stalling master election on transient readiness errors.
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
+	// Fence only once a candidate exists, so a master that cannot be replaced keeps serving.
+	if liveMaster != nil && liveMaster.Name != master.Name && !r.fenced(ctx, dfi, liveMaster) {
+		return ctrl.Result{RequeueAfter: fenceRetryInterval}, nil
+	}
+
+	if !dfi.stillEligible(ctx, master) {
+		return ctrl.Result{RequeueAfter: candidateRetryInterval}, nil
+	}
+	from := ""
+	if liveMaster != nil {
+		from = liveMaster.Name
+	}
+	if err = dfi.markPromoting(ctx, master, from); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err = dfi.configureReplication(ctx, master); err != nil {
+		// Check for transient replication errors.
+		if isReplicationCancelledError(err) {
+			log.Info("replication cancelled during initial setup (transient), will retry", "error", err)
+			return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("failed to configure replication: %w", err)
+	}
+	if err = dfi.deleteMasterRoleLabels(ctx, func(p *corev1.Pod) bool { return p.Name == master.Name }); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to delete the old master role label: %w", err)
+	}
+	// Replication was just configured. Return and let the next reconciliation
+	// work with fresh pod data (the pod now has updated labels).
+	r.EventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Replication", "Initial replication configured")
+
+	// Ensure we still poll the current pod if it triggered this event and isn't ready
+	if !podReady {
+		log.Info("pod not ready yet, will retry after initial replication config", "pod", pod.Name)
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// fenced shuts down the terminating liveMaster and reports whether a replica may be
+// promoted: only once the old master no longer answers as master (connection refused,
+// probe timeout or another role). A promotion while the old master still serves would
+// let it ack writes the new master never sees, so the caller retries the fence instead.
+//
+// There is no deadline: a master that keeps answering as master, even after kubelet's
+// SIGTERM, is fenced again on every retry and the promotion waits until it stops, at
+// the latest when kubelet kills it at the end of its termination grace period
+// (resources.DefaultTerminationGracePeriodSeconds unless the spec sets one). That
+// trades availability for safety: the old master keeps acking writes on its open
+// connections meanwhile, but new connections may find no master for up to that long.
+// Two masters are never served.
+func (r *DfPodLifeCycleReconciler) fenced(ctx context.Context, dfi *DragonflyInstance, liveMaster *corev1.Pod) bool {
+	err := dfi.fenceTerminatingMaster(ctx, liveMaster)
+	if err == nil {
+		return true
+	}
+	log.FromContext(ctx).Info("terminating master still serves as master, retrying the fence before promoting", "pod", liveMaster.Name, "error", err)
+	return false
 }
 
 // SetupWithManager sets up the controller with the Manager.

@@ -82,6 +82,8 @@ func (r *DragonflyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if dfiStatus.Phase == PhaseRollingUpdate || dfiStatus.IsRollingUpdate {
 		log.Info("rolling out new version")
+		// The pod lifecycle controller's failover must not pick a replica this deletes.
+		defer lockTopology(dfi.df)()
 
 		statefulSet, err := dfi.getStatefulSet(ctx)
 		if err != nil {

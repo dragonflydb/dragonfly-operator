@@ -165,7 +165,9 @@ type DragonflySpec struct {
 
 	// (Optional) Duration in seconds the Dragonfly pod needs to terminate gracefully.
 	// Raise it when the shutdown snapshot of a large dataset needs more than the
-	// Kubernetes default of 30 seconds. Defaults to the Kubernetes default when unset.
+	// default. Defaults to 40 seconds: the Kubernetes default of 30 plus the 10 second
+	// preStop delay that keeps a terminating master serving until the operator has
+	// handed it over to a replica. A value set here includes the preStop delay.
 	// +optional
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Minimum=0

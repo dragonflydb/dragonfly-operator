@@ -6,6 +6,7 @@ import (
 	resourcesv1 "github.com/dragonflydb/dragonfly-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/utils/ptr"
 )
 
 func TestGenerateDragonflyResources_TerminationGracePeriodSeconds(t *testing.T) {
@@ -15,7 +16,7 @@ func TestGenerateDragonflyResources_TerminationGracePeriodSeconds(t *testing.T) 
 		spec     *int64
 		expected *int64
 	}{
-		{name: "unset keeps the Kubernetes default", spec: nil, expected: nil},
+		{name: "unset leaves room for the preStop delay", spec: nil, expected: ptr.To(int64(DefaultTerminationGracePeriodSeconds))},
 		{name: "set is passed to the pod template", spec: &grace, expected: &grace},
 	}
 

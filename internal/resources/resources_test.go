@@ -430,6 +430,24 @@ func TestProbes_DefaultUseImageHealthcheck(t *testing.T) {
 	assert.Nil(t, c.StartupProbe, "no startup probe without custom probes")
 }
 
+func TestPreStop_DelaysTerminationForTakeover(t *testing.T) {
+	df := newTestDragonfly(1)
+	objs, err := GenerateDragonflyResources(df, "")
+	require.NoError(t, err)
+
+	sts := findStatefulSet(objs)
+	require.NotNil(t, sts)
+	c := sts.Spec.Template.Spec.Containers[0]
+
+	require.NotNil(t, c.Lifecycle)
+	require.NotNil(t, c.Lifecycle.PreStop)
+	require.NotNil(t, c.Lifecycle.PreStop.Exec)
+	assert.Equal(t, []string{"sleep", "10"}, c.Lifecycle.PreStop.Exec.Command)
+
+	require.NotNil(t, sts.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	assert.Equal(t, int64(40), *sts.Spec.Template.Spec.TerminationGracePeriodSeconds)
+}
+
 func TestProbes_PointToMountedScriptsWhenCustomSet(t *testing.T) {
 	df := newTestDragonfly(1)
 	df.Spec.CustomStartupProbeConfigMap = &corev1.LocalObjectReference{Name: "my-startup"}
