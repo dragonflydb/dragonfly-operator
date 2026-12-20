@@ -309,6 +309,33 @@ func TestReconcileResources_PdbFollowsSpec(t *testing.T) {
 	assert.False(t, pdbExists(c), "scaling to one replica deletes the PDB, as before")
 }
 
+func TestReconcileResources_KeepsUserPdb(t *testing.T) {
+	ctx := context.Background()
+	key := client.ObjectKey{Namespace: "default", Name: "df"}
+	disabled := false
+
+	for name, spec := range map[string]dfv1alpha1.DragonflySpec{
+		"pdb disabled": {Replicas: 3, Pdb: &dfv1alpha1.PdbSpec{Enabled: &disabled}},
+		"one replica":  {Replicas: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			df := &dfv1alpha1.Dragonfly{
+				ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default", UID: "uid"},
+				Spec:       spec,
+			}
+			c, _, dfi := newReconcileFixture(t, df)
+			// A budget managed outside the operator that happens to share the
+			// Dragonfly's name. It has no owner reference to the Dragonfly.
+			require.NoError(t, c.Create(ctx, &policyv1.PodDisruptionBudget{
+				ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default"},
+			}))
+
+			require.NoError(t, dfi.reconcileResources(ctx))
+			require.NoError(t, c.Get(ctx, key, &policyv1.PodDisruptionBudget{}), "a PDB the Dragonfly does not own is kept")
+		})
+	}
+}
+
 func newReconcileFixture(t *testing.T, df *dfv1alpha1.Dragonfly) (client.Client, *record.FakeRecorder, *DragonflyInstance) {
 	t.Helper()
 	scheme := runtime.NewScheme()

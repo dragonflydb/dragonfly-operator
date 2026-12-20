@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -758,13 +759,8 @@ func (dfi *DragonflyInstance) reconcileResources(ctx context.Context) error {
 		dfi.log.Info("patched resource", "resource", desired.GetName())
 	}
 	if dfi.df.Spec.Replicas < 2 || !dfi.df.Spec.Pdb.PdbEnabled() {
-		if err = dfi.client.Delete(ctx, &policyv1.PodDisruptionBudget{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      dfi.df.Name,
-				Namespace: dfi.df.Namespace,
-			},
-		}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete pod disruption budget: %w", err)
+		if err = dfi.deleteOwnedPdb(ctx); err != nil {
+			return err
 		}
 	}
 	status := dfi.getStatus()
@@ -774,6 +770,28 @@ func (dfi *DragonflyInstance) reconcileResources(ctx context.Context) error {
 			return fmt.Errorf("failed to update the dragonfly object")
 		}
 		dfi.eventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Resources", "Created resources")
+	}
+	return nil
+}
+
+// deleteOwnedPdb deletes the PodDisruptionBudget named after the Dragonfly,
+// but only if the Dragonfly owns it. A budget with the same name that was
+// created outside the operator is left alone.
+func (dfi *DragonflyInstance) deleteOwnedPdb(ctx context.Context) error {
+	var pdb policyv1.PodDisruptionBudget
+	if err := dfi.client.Get(ctx, client.ObjectKey{Namespace: dfi.df.Namespace, Name: dfi.df.Name}, &pdb); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get pod disruption budget: %w", err)
+	}
+	if !slices.ContainsFunc(pdb.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return ref.UID == dfi.df.UID
+	}) {
+		return nil
+	}
+	if err := dfi.client.Delete(ctx, &pdb, client.Preconditions{UID: &pdb.UID}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete pod disruption budget: %w", err)
 	}
 	return nil
 }
