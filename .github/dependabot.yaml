@@ -13,8 +13,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Disable routine version bumps; Dependabot security updates (CVEs) still open PRs.
+    open-pull-requests-limit: 0
     commit-message:
-      prefix: "chore(actions):"
+      prefix: "chore(deps):"
     labels:
       - "dependencies"
       - "go"
