@@ -539,6 +539,48 @@ func (dfi *DragonflyInstance) replicaOf(ctx context.Context, pod *corev1.Pod, ma
 	return nil
 }
 
+// reconcileSnapshotCron applies spec.snapshot to the snapshot_cron of running pods.
+// replicaOf and replicaOfNoOne only set it when a pod changes role, so a change of
+// spec.snapshot.enableOnMasterOnly would otherwise not reach pods that keep their role.
+func (dfi *DragonflyInstance) reconcileSnapshotCron(ctx context.Context) error {
+	if dfi.df.Spec.Snapshot == nil || dfi.df.Spec.Snapshot.Cron == "" {
+		return nil
+	}
+
+	pods, err := dfi.getPods(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get dragonfly pods: %w", err)
+	}
+
+	for _, pod := range pods.Items {
+		if !roleExists(&pod) || !isHealthy(&pod) {
+			continue
+		}
+
+		desired := dfi.df.Spec.Snapshot.Cron
+		if isReplica(&pod) && dfi.df.Spec.Snapshot.EnableOnMasterOnly {
+			desired = ""
+		}
+
+		redisClient := dfi.getRedisClient(pod.Status.PodIP)
+		current, err := redisClient.ConfigGet(ctx, "snapshot_cron").Result()
+		if err != nil {
+			return fmt.Errorf("failed to get snapshot_cron on pod %s: %w", pod.Name, err)
+		}
+
+		if value, ok := current["snapshot_cron"]; ok && value == desired {
+			continue
+		}
+
+		dfi.log.Info("updating snapshot cron schedule", "pod", pod.Name, "cron", desired)
+		if _, err := redisClient.ConfigSet(ctx, "snapshot_cron", desired).Result(); err != nil {
+			return fmt.Errorf("failed to set snapshot_cron on pod %s: %w", pod.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // replicaOfNoOne configures the pod as a master along while updating other pods to be replicas
 func (dfi *DragonflyInstance) replicaOfNoOne(ctx context.Context, pod *corev1.Pod) error {
 	redisClient := dfi.getRedisClient(pod.Status.PodIP)
