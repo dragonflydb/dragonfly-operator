@@ -24,6 +24,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -583,4 +585,156 @@ func TestDeletePod_UIDPrecondition(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, key, &corev1.Pod{})))
 
 	require.NoError(t, dfi.deletePod(ctx, current), "deleting an already deleted pod is not an error")
+}
+
+// fakeSnapshotCronServer keeps a snapshot_cron value that CONFIG GET returns
+// and CONFIG SET replaces. HELLO is rejected so the client falls back to RESP2.
+func fakeSnapshotCronServer(t *testing.T, addr, cron string) func() string {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	var mu sync.Mutex
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				for {
+					args, err := readRESPArray(r)
+					if err != nil {
+						return
+					}
+					command := strings.ToLower(strings.Join(args[:min(len(args), 2)], " "))
+					mu.Lock()
+					switch {
+					case command == "hello" || strings.HasPrefix(command, "hello "):
+						_, err = conn.Write([]byte("-ERR unknown command\r\n"))
+					case command == "config get" && len(args) == 3 && args[2] == "snapshot_cron":
+						_, err = fmt.Fprintf(conn, "*2\r\n$13\r\nsnapshot_cron\r\n$%d\r\n%s\r\n", len(cron), cron)
+					case command == "config set" && len(args) == 4 && args[2] == "snapshot_cron":
+						cron = args[3]
+						_, err = conn.Write([]byte("+OK\r\n"))
+					default:
+						_, err = conn.Write([]byte("+OK\r\n"))
+					}
+					mu.Unlock()
+					if err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return cron
+	}
+}
+
+// TestReconcileSnapshotCron guards against spec.snapshot.enableOnMasterOnly
+// only being applied when a pod changes role. Pods that keep their role must
+// also follow a change of the field once the instance is reconciled. The
+// reconciler dials each pod on the fixed admin port, so the IPv4 and IPv6
+// loopback addresses stand in for the master and the replica.
+func TestReconcileSnapshotCron(t *testing.T) {
+	const schedule = "* * * * *"
+
+	tests := []struct {
+		name               string
+		enableOnMasterOnly bool
+		masterCron         string
+		replicaCron        string
+		wantMasterCron     string
+		wantReplicaCron    string
+	}{
+		{
+			name:               "enabling master only clears the replica schedule",
+			enableOnMasterOnly: true,
+			masterCron:         schedule,
+			replicaCron:        schedule,
+			wantMasterCron:     schedule,
+			wantReplicaCron:    "",
+		},
+		{
+			name:               "disabling master only restores the replica schedule",
+			enableOnMasterOnly: false,
+			masterCron:         schedule,
+			replicaCron:        "",
+			wantMasterCron:     schedule,
+			wantReplicaCron:    schedule,
+		},
+		{
+			name:               "master without a schedule gets it back",
+			enableOnMasterOnly: true,
+			masterCron:         "",
+			replicaCron:        "",
+			wantMasterCron:     schedule,
+			wantReplicaCron:    "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, dfv1alpha1.AddToScheme(scheme))
+
+			df := &dfv1alpha1.Dragonfly{
+				ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default", UID: "uid"},
+				Spec: dfv1alpha1.DragonflySpec{
+					Replicas: 2,
+					Snapshot: &dfv1alpha1.Snapshot{Cron: schedule, Dir: "/tmp", EnableOnMasterOnly: tt.enableOnMasterOnly},
+				},
+				Status: dfv1alpha1.DragonflyStatus{Phase: PhaseReady},
+			}
+			newPod := func(name, ip, role string) *corev1.Pod {
+				return &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: name, Namespace: df.Namespace,
+						Labels: map[string]string{
+							resources.DragonflyNameLabelKey:     df.Name,
+							resources.KubernetesPartOfLabelKey:  resources.KubernetesPartOf,
+							resources.KubernetesAppNameLabelKey: resources.KubernetesAppName,
+							resources.RoleLabelKey:              role,
+						},
+					},
+					Status: corev1.PodStatus{
+						Phase:             corev1.PodRunning,
+						PodIP:             ip,
+						Conditions:        []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+						ContainerStatuses: []corev1.ContainerStatus{{Name: resources.DragonflyContainerName, Ready: true}},
+					},
+				}
+			}
+			const masterIP, replicaIP = "127.0.0.1", "::1"
+			master := newPod("df-0", masterIP, resources.Master)
+			replica := newPod("df-1", replicaIP, resources.Replica)
+
+			port := strconv.Itoa(resources.DragonflyAdminPort)
+			masterCron := fakeSnapshotCronServer(t, net.JoinHostPort(masterIP, port), tt.masterCron)
+			replicaCron := fakeSnapshotCronServer(t, net.JoinHostPort(replicaIP, port), tt.replicaCron)
+
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(df, master, replica).WithStatusSubresource(df).Build()
+			r := &DragonflyReconciler{Reconciler: Reconciler{
+				Client:                c,
+				Scheme:                scheme,
+				EventRecorder:         record.NewFakeRecorder(10),
+				DefaultDragonflyImage: "dragonfly:test",
+			}}
+
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(df)})
+			require.NoError(t, err)
+			assert.True(t, result.IsZero())
+			assert.Equal(t, tt.wantMasterCron, masterCron())
+			assert.Equal(t, tt.wantReplicaCron, replicaCron())
+		})
+	}
 }

@@ -147,6 +147,12 @@ func (r *DragonflyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		dfi.eventRecorder.Event(dfi.df, corev1.EventTypeNormal, "Rollout", "Completed")
 	}
 
+	if dfiStatus.Phase == PhaseReady {
+		if err = dfi.reconcileSnapshotCron(ctx); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to reconcile snapshot cron: %w", err)
+		}
+	}
+
 	return ctrl.Result{}, nil
 }
 
