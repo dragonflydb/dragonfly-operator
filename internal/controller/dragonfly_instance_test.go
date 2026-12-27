@@ -265,6 +265,57 @@ func TestReconcileResources_PreservesPodManagementPolicy(t *testing.T) {
 	})
 }
 
+// TestReconcileResources_ServiceNodePort runs the real reconcile path. A
+// nodePort set in the spec must reach the live Service, while an unset one must
+// keep the port that is already allocated.
+func TestReconcileResources_ServiceNodePort(t *testing.T) {
+	ctx := context.Background()
+	key := client.ObjectKey{Namespace: "default", Name: "df"}
+
+	for _, serviceType := range []corev1.ServiceType{corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer} {
+		t.Run(string(serviceType), func(t *testing.T) {
+			df := &dfv1alpha1.Dragonfly{
+				ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default", UID: "uid"},
+				Spec: dfv1alpha1.DragonflySpec{
+					Replicas:    1,
+					ServiceSpec: &dfv1alpha1.ServiceSpec{Type: serviceType, NodePort: 30001},
+				},
+			}
+			c, _, dfi := newReconcileFixture(t, df)
+			require.NoError(t, dfi.reconcileResources(ctx))
+
+			df.Spec.ServiceSpec.NodePort = 30002
+			require.NoError(t, dfi.reconcileResources(ctx))
+
+			var svc corev1.Service
+			require.NoError(t, c.Get(ctx, key, &svc))
+			assert.Equal(t, int32(30002), svc.Spec.Ports[0].NodePort, "a changed nodePort must be applied")
+
+			df.Spec.ServiceSpec.NodePort = 0
+			require.NoError(t, dfi.reconcileResources(ctx))
+
+			require.NoError(t, c.Get(ctx, key, &svc))
+			assert.Equal(t, int32(30002), svc.Spec.Ports[0].NodePort, "an unset nodePort must keep the allocated port")
+		})
+	}
+
+	t.Run("switch from ClusterIP", func(t *testing.T) {
+		df := &dfv1alpha1.Dragonfly{
+			ObjectMeta: metav1.ObjectMeta{Name: "df", Namespace: "default", UID: "uid"},
+			Spec:       dfv1alpha1.DragonflySpec{Replicas: 1},
+		}
+		c, _, dfi := newReconcileFixture(t, df)
+		require.NoError(t, dfi.reconcileResources(ctx))
+
+		df.Spec.ServiceSpec = &dfv1alpha1.ServiceSpec{Type: corev1.ServiceTypeNodePort, NodePort: 30001}
+		require.NoError(t, dfi.reconcileResources(ctx))
+
+		var svc corev1.Service
+		require.NoError(t, c.Get(ctx, key, &svc))
+		assert.Equal(t, int32(30001), svc.Spec.Ports[0].NodePort)
+	})
+}
+
 func TestReconcileResources_PdbFollowsSpec(t *testing.T) {
 	ctx := context.Background()
 	key := client.ObjectKey{Namespace: "default", Name: "df"}
