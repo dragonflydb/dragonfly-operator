@@ -706,11 +706,12 @@ func (dfi *DragonflyInstance) reconcileResources(ctx context.Context) error {
 				svcDesired.Spec.ClusterIP = svcExisting.Spec.ClusterIP
 				svcDesired.Spec.IPFamilies = svcExisting.Spec.IPFamilies
 				svcDesired.Spec.IPFamilyPolicy = svcExisting.Spec.IPFamilyPolicy
-				// Preserve NodePorts for NodePort and LoadBalancer services
+				// Preserve allocated NodePorts for NodePort and LoadBalancer services,
+				// unless the spec asks for a specific one
 				if svcDesired.Spec.Type == corev1.ServiceTypeNodePort || svcDesired.Spec.Type == corev1.ServiceTypeLoadBalancer {
 					for i := range svcDesired.Spec.Ports {
 						for j := range svcExisting.Spec.Ports {
-							if svcDesired.Spec.Ports[i].Name == svcExisting.Spec.Ports[j].Name {
+							if svcDesired.Spec.Ports[i].NodePort == 0 && svcDesired.Spec.Ports[i].Name == svcExisting.Spec.Ports[j].Name {
 								svcDesired.Spec.Ports[i].NodePort = svcExisting.Spec.Ports[j].NodePort
 								break
 							}
